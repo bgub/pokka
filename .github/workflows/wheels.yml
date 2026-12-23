@@ -74,9 +74,56 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install wasm32 target & wasm-bindgen-cli
+        run: |
+          rustup target add wasm32-unknown-unknown
+          WBG_VERSION=$(python3 -c 'import tomllib; pkgs = tomllib.load(open("rust/Cargo.lock", "rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"] == "wasm-bindgen"))')
+          echo "Installing wasm-bindgen-cli ${WBG_VERSION}"
+          cargo install --locked wasm-bindgen-cli --version "${WBG_VERSION}"
+      - name: Build pokka-wasm (SIMD128 + WebGPU)
+        run: |
+          RUSTFLAGS="-C target-feature=+simd128" \
+            cargo build --release --locked \
+            --manifest-path rust/Cargo.toml \
+            --target wasm32-unknown-unknown \
+            -p pokka-wasm
+          wasm-bindgen rust/target/wasm32-unknown-unknown/release/pokka_wasm.wasm \
+            --target web --no-typescript --out-dir dist
+      - name: Smoke-test WASM module in Node
+        run: |
+          EXPECTED_VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("rust/pokka-wasm/Cargo.toml", "rb"))["package"]["version"])')
+          EXPECTED_VERSION="$EXPECTED_VERSION" node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import init, { PokkaWasm, cancel_synthesis, has_simd128, pokka_version } from "./dist/pokka_wasm.js";
+            await init({ module_or_path: readFileSync("./dist/pokka_wasm_bg.wasm") });
+            const ver = pokka_version();
+            const simd = has_simd128();
+            if (ver !== process.env.EXPECTED_VERSION) {
+              throw new Error(`Expected pokka_version()=${process.env.EXPECTED_VERSION}, got ${ver}`);
+            }
+            if (!simd) {
+              throw new Error("Expected has_simd128() to be true");
+            }
+            if (typeof PokkaWasm !== "function" || typeof cancel_synthesis !== "function") {
+              throw new Error("Missing expected WASM exports");
+            }
+            console.log(`pokka-wasm smoke test passed: v${ver}, simd128=${simd}`);
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm
+          path: |
+            dist/pokka_wasm.js
+            dist/pokka_wasm_bg.wasm
+          if-no-files-found: error
+
   github-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [wheel, sdist]
+    needs: [wheel, sdist, wasm]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -103,8 +150,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: wheels-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
