@@ -185,3 +185,16 @@ Uniformly sampled across the full Seed-TTS-Eval test splits (`200 / 1,088` EN + 
 - **Speed (`Q8`, `group_size=64`):** **`0.21 ms/frame`** (`832 µs` per 4-frame chunk) on M4 Pro Metal.
 - **Offline vs. Primed-Streaming Parity (FP32):** `1.22e-05` max absolute error.
 - **TTS Acoustic Quality (`EN Studio N=50`):** **`4.325` UTMOS22 / `11.85 dB` HNR / `12.25 ¢` pitch curvature** on Pokka (`pokka-q8`) and **`4.061` UTMOS22 / `10.59 dB` HNR / `15.46 ¢`** on Pokka Mini (`pokka-mini-q8`), with **`3.198` UTMOS / `14.42 dB` HNR** across 21 languages.
+
+---
+
+## 6. Local Speed Eval
+
+`post-training/eval_speed.py` measures Pokka and Pokka Mini on this machine and writes comparison plots. Each model/backend pair runs in a fresh process. The probe uses the language fixtures in `tests/fixtures/frontend_v5.json`, one warmup stream, then three timed streams per prompt. Japanese requires `pokka-tts[cjk]`.
+
+```bash
+pip install "pokka-tts[eval,cjk]"
+python post-training/eval_speed.py
+```
+
+Results go to `outputs/eval-speed/`: `summary.json`, per-run JSON, and `ttfa.png`, `speed.png`, `rss.png`. Pass `--backends cuda cpu wgpu` on NVIDIA machines. These numbers are hardware-specific and are separate from the M4 Pro tables above.
