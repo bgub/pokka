@@ -598,3 +598,105 @@ def test_multilingual_hard_text_and_czech_normalizer():
     assert normalize_text("S 5 lidmi, ke 3 domům, 2 + 3 = 5, info@firma.cz.", "cs") == (
         "S pěti lidmi, ke třem domům, dva plus tři se rovná pěti, info zavináč firma tečka cé zet."
     )
+    # BEL-505 / PR #914: Unicode superscripts + IT / RU / AR / TH normalizers
+    assert normalize_text("数值为1.5×10⁻¹²瓦", "zh") == "数值为一点五乘以十的负十二次方瓦"
+    assert normalize_text("10⁻¹²", "en") == "ten to the negative twelve"
+    assert normalize_text("Il pacco costa 12,50 € con sconto 50%.", "it") == (
+        "Il pacco costa dodici euro e cinquanta con sconto cinquanta per cento."
+    )
+    assert normalize_text("Цена 199 ₽, скорость 120 км/ч.", "ru") == (
+        "Цена сто девяносто девять рублей, скорость сто двадцать километров в час."
+    )
+    assert normalize_text("٥٠٪ و١٩٩ و10⁻¹²", "ar") == (
+        "خمسون بالمئة ومئة وتسعة وتسعون وعشرة أس سالب اثنا عشر"
+    )
+    assert normalize_text("ราคา 199 บาท ลด 33.3%", "th") == (
+        "ราคา หนึ่งร้อยเก้าสิบเก้าบาท ลด สามสิบสามจุดสามเปอร์เซ็นต์"
+    )
+    # Full 25-language coverage smoke checks (ja, ko, hi, uk, fa, nl, sv, tr, id, vi, pl, bn, ur)
+    assert normalize_text("価格は199円、割引50%。", "ja") == "価格は百九十九円、割引五十パーセント。"
+    assert normalize_text("가격은 19,900원이고 50% 할인입니다.", "ko") == (
+        "가격은 만구천구백 원이고 오십 퍼센트 할인입니다."
+    )
+    assert normalize_text("३०% और ₹1,25,000", "hi") == "तीस प्रतिशत और एक लाख पच्चीस हज़ार रुपये"
+    assert normalize_text("Ціна 199 грн, 50%", "uk") == "Ціна сто дев'яносто дев'ять гривень, п'ятдесят відсотків"
+    assert normalize_text("۵۰٪ و ۱۹۹", "fa") == "پنجاه درصد و صد و نود و نه"
+    assert normalize_text("22 en €12,50 bij 50%", "nl") == "tweeëntwintig en twaalf euro vijftig bij vijftig procent"
+    assert normalize_text("Pris 199 kr, 50%", "sv") == "Pris ett hundra nittionio kronor, femtio procent"
+    assert normalize_text("%50 indirim, 199 TL", "tr") == "yüzde elli indirim, yüz doksan dokuz lira"
+    assert normalize_text("Harga Rp 1.199, 50%", "id") == "Harga seribu seratus sembilan puluh sembilan rupiah, lima puluh persen"
+    assert normalize_text("21, 50% và 199₫", "vi") == "hai mươi mốt, năm mươi phần trăm và một trăm chín mươi chín đồng"
+    assert normalize_text("21 zł i 50%", "pl") == "dwadzieścia jeden złotych i pięćdziesiąt procent"
+    assert normalize_text("৩০% এবং ৳199", "bn") == "ত্রিশ শতাংশ এবং এক শত নিরানব্বই টাকা"
+    assert normalize_text("۵۰٪ اور 199", "ur") == "پچاس فیصد اور ایک سو ننانوے"
+
+
+def test_spanish_issue6_normalizer_edge_cases():
+    # bgub/pokka#6: Spanish time, LatAm/dot numbers, ordinals, symbols, currencies, abbreviations, fractions
+    assert (
+        normalize_text("La conferencia comienza a las 14:00 horas.", "es")
+        == "La conferencia comienza a las catorce horas."
+    )
+    assert (
+        normalize_text("El total es $1,250.50 en efectivo.", "es")
+        == "El total es mil doscientos cincuenta dólares con cincuenta en efectivo."
+    )
+    assert (
+        normalize_text("El número pi vale aproximadamente 3.14.", "es")
+        == "El número pi vale aproximadamente tres punto catorce."
+    )
+    assert (
+        normalize_text("Vendimos 281,001 boletos esta temporada.", "es")
+        == "Vendimos doscientos ochenta y un mil un boletos esta temporada."
+    )
+    assert (
+        normalize_text("Terminó en 1.er lugar y su amigo en 3.er lugar.", "es")
+        == "Terminó en primer lugar y su amigo en tercer lugar."
+    )
+    assert (
+        normalize_text("El trayecto toma ≈ 50 minutos en metro.", "es")
+        == "El trayecto toma aproximadamente cincuenta minutos en metro."
+    )
+    assert (
+        normalize_text("La tienda A & B abre los sábados.", "es")
+        == "La tienda A y B abre los sábados."
+    )
+    assert normalize_text("Cuesta 281 dólares.", "es") == "Cuesta doscientos ochenta y un dólares."
+    assert (
+        normalize_text("Cuesta 281001 dólares.", "es")
+        == "Cuesta doscientos ochenta y un mil un dólares."
+    )
+    assert (
+        normalize_text("Mi hermana cumple 31 años mañana.", "es")
+        == "Mi hermana cumple treinta y un años mañana."
+    )
+    assert (
+        normalize_text("El almuerzo cuesta Bs. 45.50 por persona.", "es")
+        == "El almuerzo cuesta cuarenta y cinco bolivianos con cincuenta por persona."
+    )
+    assert (
+        normalize_text("El vuelo despega a las 9:30 a.m. en punto.", "es")
+        == "El vuelo despega a las nueve treinta de la mañana en punto."
+    )
+    assert (
+        normalize_text("El trayecto en coche dura unas 3 h.", "es")
+        == "El trayecto en coche dura unas tres horas."
+    )
+    assert (
+        normalize_text("La oficina del Lic. Torres queda en la Av. Reforma.", "es")
+        == "La oficina del Licenciado Torres queda en la Avenida Reforma."
+    )
+    assert (
+        normalize_text("El paquete llegó ayer desde EE. UU.", "es")
+        == "El paquete llegó ayer desde Estados Unidos."
+    )
+    assert (
+        normalize_text("Usa una velocidad de 1/125 s para media Luna.", "es")
+        == "Usa una velocidad de uno sobre ciento veinticinco segundos para media Luna."
+    )
+    assert (
+        normalize_text(
+            "Empieza con ISO 100, apertura f/8 y velocidad de 1/250 s para Luna llena.", "es"
+        )
+        == "Empieza con ISO cien, apertura efe ocho y velocidad de uno sobre doscientos cincuenta segundos para Luna llena."
+    )

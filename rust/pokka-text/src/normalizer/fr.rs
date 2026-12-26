@@ -1,11 +1,11 @@
 //! French text normalizer.
 
 use super::common::{
-    collapse_ws, is_fr_alnum_dot_comma, is_fr_alnum_or_slash, next_char,
+    collapse_ws, digits_to_words, is_fr_alnum_dot_comma, is_fr_alnum_or_slash, next_char,
     normalize_codes_and_phones, normalize_fractions_and_math, normalize_numeric_dates,
-    normalize_numeric_ranges, normalize_short_model_codes, normalize_unicode_minus,
-    normalize_web_files_versions, normalize_zero_padded_hyphen_codes, prev_char, replace_bounded,
-    spell_out, strip_space_seps, HardTextLang, MathFracWords,
+    normalize_numeric_ranges, normalize_short_model_codes, normalize_superscript_powers,
+    normalize_unicode_minus, normalize_web_files_versions, normalize_zero_padded_hyphen_codes,
+    prev_char, replace_bounded, spell_out, strip_space_seps, HardTextLang, MathFracWords,
 };
 use regex::{Captures, Regex};
 use std::collections::{HashMap, HashSet};
@@ -169,11 +169,7 @@ pub fn fr_decimal_to_words(num_s: &str) -> String {
         let tail = if fp.len() <= 2 && !fp.starts_with('0') {
             fr_int_to_words(fp.parse::<i128>().unwrap_or(0))
         } else {
-            fp.bytes()
-                .filter(u8::is_ascii_digit)
-                .map(|b| FR_UNITS[(b - b'0') as usize])
-                .collect::<Vec<_>>()
-                .join(" ")
+            fr_digits_to_words(fp)
         };
         format!("{head} virgule {tail}")
     } else {
@@ -187,11 +183,7 @@ pub fn fr_decimal_to_words(num_s: &str) -> String {
 }
 
 fn fr_digits_to_words(s: &str) -> String {
-    s.bytes()
-        .filter(u8::is_ascii_digit)
-        .map(|b| FR_UNITS[(b - b'0') as usize])
-        .collect::<Vec<_>>()
-        .join(" ")
+    digits_to_words(s, FR_UNITS, " ")
 }
 
 fn fr_format_date(day: u32, month: u32, year: Option<i128>, _prefix: &str) -> String {
@@ -224,8 +216,18 @@ fn fr_hard_cfg() -> &'static HardTextLang {
             "zéro", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf",
         ],
         letters: None,
-        date_preps: &["le", "du", "au", "d'ici", "avant", "après", "depuis", "jusqu'au"],
-        phone_preps: &["appelez", "appeler", "téléphonez", "le", "au", "numéro", "tél"],
+        date_preps: &[
+            "le", "du", "au", "d'ici", "avant", "après", "depuis", "jusqu'au",
+        ],
+        phone_preps: &[
+            "appelez",
+            "appeler",
+            "téléphonez",
+            "le",
+            "au",
+            "numéro",
+            "tél",
+        ],
         int_to_words: fr_int_to_words,
         format_date: fr_format_date,
     })
@@ -420,28 +422,21 @@ pub fn normalize_fr(text: &str) -> String {
     let s = normalize_web_files_versions(&s, cfg);
     let s = normalize_numeric_dates(&s, cfg, false);
     // Handle `n° <code|digits>` before long-ID rule
-    let s = t
-        .re_numero
-        .replace_all(&s, |c: &Captures| {
-            let body = &c[1];
-            if body.bytes().all(|b| b.is_ascii_digit()) {
-                if body.len() >= 5 || (body.len() >= 2 && body.starts_with('0')) {
-                    format!("numéro {}", fr_digits_to_words(body))
-                } else {
-                    format!("numéro {}", fr_int_to_words(body.parse().unwrap_or(0)))
-                }
-            } else {
-                let spoken = body
-                    .split('-')
-                    .map(|seg| cfg.speak_code_segment(seg))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("numéro {spoken}")
-            }
-        })
-        .into_owned();
+    let s = cfg.replace_numbered_refs(&t.re_numero, &s);
     let s = normalize_codes_and_phones(&s, cfg);
     let s = normalize_zero_padded_hyphen_codes(&s, cfg);
+    let s = normalize_superscript_powers(&s, |base, neg, exp| {
+        let b = fr_decimal_to_words(base);
+        if neg {
+            format!("{b} puissance moins {}", fr_int_to_words(exp))
+        } else if exp == 2 {
+            format!("{b} au carré")
+        } else if exp == 3 {
+            format!("{b} au cube")
+        } else {
+            format!("{b} puissance {}", fr_int_to_words(exp))
+        }
+    });
 
     // 1. Time ranges (`9 h-17 h`, `14:00-16:00`), colon times (`14:30`, `18:00`), and `10h15` / `2 h 15`
     let s = t
@@ -461,7 +456,11 @@ pub fn normalize_fr(text: &str) -> String {
             let m1: i128 = c[2].parse().unwrap_or(0);
             let h2: i128 = c[3].parse().unwrap_or(0);
             let m2: i128 = c[4].parse().unwrap_or(0);
-            format!("{} à {}", fr_speak_hm(h1, Some(m1)), fr_speak_hm(h2, Some(m2)))
+            format!(
+                "{} à {}",
+                fr_speak_hm(h1, Some(m1)),
+                fr_speak_hm(h2, Some(m2))
+            )
         })
         .into_owned();
     let s = replace_bounded(
@@ -572,7 +571,15 @@ pub fn normalize_fr(text: &str) -> String {
         &t.re_chf,
         &s,
         |src, start, _| !prev_char(src, start).is_some_and(is_fr_alnum_or_slash),
-        |c| fr_currency_to_words(&c[1], "franc suisse", "francs suisses", "centime", "centimes"),
+        |c| {
+            fr_currency_to_words(
+                &c[1],
+                "franc suisse",
+                "francs suisses",
+                "centime",
+                "centimes",
+            )
+        },
     );
 
     // 4. Percentages, ordinals, units, gate codes, abbreviations, initialisms
@@ -625,31 +632,14 @@ pub fn normalize_fr(text: &str) -> String {
             }
         })
         .into_owned();
-    let s = t
-        .re_gate_code
-        .replace_all(&s, |c: &Captures| {
-            if let (Some(let_), Some(dig)) = (c.get(2), c.get(3)) {
-                format!(
-                    "{} {} {}",
-                    &c[1],
-                    let_.as_str(),
-                    fr_int_to_words(dig.as_str().parse().unwrap_or(0))
-                )
-            } else {
-                let dig = c.get(4).unwrap().as_str();
-                let let_ = c.get(5).unwrap().as_str();
-                format!(
-                    "{} {} {let_}",
-                    &c[1],
-                    fr_int_to_words(dig.parse().unwrap_or(0))
-                )
-            }
-        })
-        .into_owned();
+    let s = cfg.replace_gate_codes(&t.re_gate_code, &s);
     let s = normalize_short_model_codes(&s, cfg);
     let s = t
         .re_24_7
-        .replace_all(&s, "vingt-quatre heures sur vingt-quatre, sept jours sur sept")
+        .replace_all(
+            &s,
+            "vingt-quatre heures sur vingt-quatre, sept jours sur sept",
+        )
         .into_owned();
 
     let mut s = s;

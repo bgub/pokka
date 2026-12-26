@@ -2,9 +2,9 @@
 """Build `pokka/frontend/assets/en_pos.bin.gz` — compact Averaged Perceptron English POS tagger.
 
 Permissive commercial-safe provenance (zero GPL, zero CC-BY-SA):
-  - Teacher model: `spaCy en_core_web_sm` 3.8.0 (Explosion AI, MIT License;
-    trained on commercially licensed OntoNotes 5).
-  - Unlabeled English text corpus (100% Public Domain):
+  - Teacher model: `spaCy en_core_web_trf` 3.8.0 (or `en_core_web_sm` / `en_core_web_lg`,
+    Explosion AI, MIT License; trained on commercially licensed OntoNotes 5).
+  - Unlabeled English text corpus (100% Public Domain / CC0-1.0):
       1. Project Gutenberg public-domain English prose & science (pre-1928 US Public Domain):
          - NLTK `gutenberg` prose subset (11 works: Austen, Carroll, Chesterton, Edgeworth,
            Melville, Bryant, Burgess — excluding archaic verse/KJV)
@@ -15,6 +15,8 @@ Permissive commercial-safe provenance (zero GPL, zero CC-BY-SA):
            Mary Shelley (*Frankenstein*, #84), Bram Stoker (*Dracula*, #345).
       2. U.S. Presidential State of the Union (1945–2006) & Inaugural Addresses
          (NLTK `state_union`, `inaugural`; U.S. Government works, Public Domain, 17 U.S.C. § 105).
+      3. Modern conversational & technical English heteronym contrast sentences
+         (original CC0-1.0 examples covering modern everyday/tech contexts).
 
 Output format (`PPOS` v1, gzip level 9, mtime=0 for deterministic SHA-256):
   - Magic:      4 bytes  b"PPOS"
@@ -31,8 +33,8 @@ Output format (`PPOS` v1, gzip level 9, mtime=0 for deterministic SHA-256):
 
 Run in a temporary build venv (do NOT add spacy/nltk to Pokka's runtime deps):
   uv venv /tmp/pos_build_venv --python 3.12
-  uv pip install --python /tmp/pos_build_venv/bin/python nltk spacy requests \\
-    https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+  uv pip install --python /tmp/pos_build_venv/bin/python nltk spacy spacy-transformers "torch<2.10" requests \\
+    https://github.com/explosion/spacy-models/releases/download/en_core_web_trf-3.8.0/en_core_web_trf-3.8.0-py3-none-any.whl
   /tmp/pos_build_venv/bin/python post-training/build_en_pos_tagger.py
 """
 
@@ -83,6 +85,188 @@ GUTENBERG_EXTRA = [
     ("shelley_frankenstein_84", "https://www.gutenberg.org/cache/epub/84/pg84.txt"),
     ("stoker_dracula_345", "https://www.gutenberg.org/cache/epub/345/pg345.txt"),
 ]
+
+# Modern everyday, conversational, and technical English sentences (CC0-1.0) covering
+# contemporary contexts for English heteronyms absent from 19th-century prose.
+MODERN_CONVERSATIONAL_SENTS: tuple[str, ...] = (
+    # read / reread
+    "Please read the documentation before running the script.",
+    "I read the release notes every morning over coffee.",
+    "I read emails and issue reports before breakfast.",
+    "I read technical books and research papers every week.",
+    "I read novels and essays every weekend.",
+    "I read stories to my children every night.",
+    "I read articles online whenever I have spare time.",
+    "I read the news online every day.",
+    "You read the metrics directly from the dashboard.",
+    "We read telemetry metrics from the local database.",
+    "We read engineering papers every Friday afternoon.",
+    "They read articles and blog posts every evening.",
+    "They read newspapers every morning on the train.",
+    "The team read the crash logs yesterday afternoon.",
+    "She read the entire pull request and left three comments.",
+    "He read the final report last night.",
+    "Have you read the updated API specification yet?",
+    "The configuration file was read directly from disk.",
+    "Always reread the error message carefully before retrying.",
+    "He has reread that design doc twice this week.",
+    "Make sure you are well-read on distributed consensus.",
+    # live
+    "Join the live stream on our developer channel.",
+    "We watched the live demo from San Francisco.",
+    "They live near the downtown transit station.",
+    "The service went live after the final security audit.",
+    "Does this live preview update automatically?",
+    "Engineers live and work across four time zones.",
+    "Keep the live session open while debugging the socket.",
+    # close
+    "Click the close button in the top right corner.",
+    "Please close the browser tab when you finish.",
+    "The release deadline is getting very close.",
+    "Stay close to the microphone while recording audio.",
+    "She is a close collaborator on the compiler team.",
+    "Trading drew to a close at four in the afternoon.",
+    "Close the terminal window and restart the daemon.",
+    # record
+    "Let me record a quick screen demo for the team.",
+    "We need to record every request in the audit log.",
+    "The benchmark set a new latency record today.",
+    "Check the DNS record for the staging domain.",
+    "Keep a written record of all schema migrations.",
+    "They plan to record the podcast episode tonight.",
+    # lead
+    "She will lead the mobile engineering group next quarter.",
+    "Check the lead time on the hardware shipment.",
+    "Old plumbing fixtures sometimes still contain lead.",
+    "The new model took the lead on every benchmark.",
+    "Lead the onboarding session for new contributors.",
+    "The technician replaced a corroded lead pipe.",
+    # wind / tear / wound
+    "Wind the charging cable neatly before packing it.",
+    "Strong wind delayed the evening flight out of Denver.",
+    "The mountain road will wind along the river.",
+    "Do not tear the barcode label on the package.",
+    "A single tear rolled down her cheek during the film.",
+    "Normal wear and tear slowly degrades the battery.",
+    "He wound the bandage tightly around his wrist.",
+    "The nurse cleaned a deep wound on his arm.",
+    "She has wound the vintage mechanical watch.",
+    # present / project / object
+    "We will present the quarterly roadmap tomorrow morning.",
+    "At the present time, all integration checks are green.",
+    "She ordered a birthday present online last night.",
+    "Open the Rust project inside your code editor.",
+    "This open-source project ships with zero C dependencies.",
+    "The model can project revenue growth over five years.",
+    "Serialize the JSON object before sending the payload.",
+    "Reviewers may object to breaking the public interface.",
+    "That shiny object on the desk is a USB dongle.",
+    # content / minute / use / used
+    "The content creator uploaded a high-resolution clip.",
+    "Verify the content length header on every response.",
+    "Most users are content with the default dark theme.",
+    "Wait a minute while the container finishes starting.",
+    "Inspect the minute details in the profiling trace.",
+    "You can use the CLI tool to export quantized weights.",
+    "It is of no use retrying after an authentication error.",
+    "We used to deploy manually on Friday afternoons.",
+    "She used a memory profiler to isolate the leak.",
+    "They used to live near the university campus.",
+    # Polish / polish / desert / bow / bass / console / refuse / resume / invalid
+    "We ordered traditional Polish dumplings for lunch.",
+    "He speaks fluent Polish and German.",
+    "Please polish the UI spacing before the launch.",
+    "She bought a bottle of clear nail polish.",
+    "The crew crossed the desert in solar vehicles.",
+    "Good leaders never desert their teammates under pressure.",
+    "He tuned the bass guitar before the studio session.",
+    "The chef grilled fresh sea bass with lemon.",
+    "Open the developer console to inspect network calls.",
+    "Friends tried to console him after the tough loss.",
+    "Upload your updated resume as a PDF file.",
+    "The worker will resume processing after the timeout.",
+    "The server rejected the invalid access token.",
+    "The clinic provides home care for an invalid patient.",
+    "Municipal trucks collect household refuse on Tuesdays.",
+    "The firewall will refuse unauthorized inbound connections.",
+    "The performers bow to the cheering audience.",
+    "She tied a neat bow around the gift box.",
+    # noun/verb stress & -ate heteronyms
+    "Farmers sell fresh organic produce at the market.",
+    "The pipeline can produce deterministic builds on Linux.",
+    "Every pull request is subject to automated review.",
+    "Never subject production traffic to untested migrations.",
+    "Both companies signed a multi-year cloud contract.",
+    "Metal rails contract slightly in freezing weather.",
+    "Resolve the merge conflict before rebasing the branch.",
+    "Those two configuration flags conflict with each other.",
+    "Apply for a parking permit through the city portal.",
+    "The sandbox does not permit arbitrary network access.",
+    "The startup won the annual robotics contest.",
+    "Lawyers plan to contest the disputed patent claim.",
+    "Subscribe to the weekly engineering digest email.",
+    "Give the parser a moment to digest the large file.",
+    "Track your training progress in the live dashboard.",
+    "The work will progress faster once tests are green.",
+    "Citizens organized a peaceful protest outside city hall.",
+    "Developers may protest against sudden pricing changes.",
+    "The automaker issued a safety recall for battery packs.",
+    "I cannot recall the exact commit hash right now.",
+    "Request a full refund if the order arrives damaged.",
+    "The billing system will refund duplicate charges.",
+    "We keep separate staging and production environments.",
+    "Please separate unit tests from slow integration suites.",
+    "The server ran at a moderate CPU load all night.",
+    "Volunteers moderate discussions on the community forum.",
+    "Choose an appropriate timeout for remote RPC calls.",
+    "Congress will appropriate funding for the research grant.",
+    "She gave a clear and articulate technical presentation.",
+    "Try to articulate the trade-offs in the design doc.",
+    "That breaking change was a deliberate architectural choice.",
+    "The committee will deliberate on the proposal tomorrow.",
+    "They built an elaborate caching layer for static assets.",
+    "Could you elaborate on the memory footprint numbers?",
+    "The team hosted an intimate dinner after the release.",
+    "That is a legitimate security concern worth fixing.",
+    "Here is an approximate estimate of the download size.",
+    "Those curves approximate the measured latency distribution.",
+    "Take an alternate route when highway traffic stalls.",
+    "The LEDs alternate between amber and green during boot.",
+    "She is a strong advocate for accessible software.",
+    "Engineers advocate keeping public interfaces small.",
+    "Give me a rough estimate of the build duration.",
+    "We estimate the bundle takes two megabytes on disk.",
+    "Every graduate receives a digital certificate.",
+    "Students graduate from the program in late May.",
+    "Add a custom data attribute to the button element.",
+    "Analysts attribute the speedup to better cache locality.",
+    "Follow the project code of conduct in all issues.",
+    "Researchers conduct blind listening evaluations monthly.",
+    "Check the default timeout in the configuration file.",
+    "The option will default to CPU when no GPU is found.",
+    "Run a quick survey of existing open-source libraries.",
+    "Engineers survey the telemetry data every Monday.",
+    "Inspect the transfer speed over the local network.",
+    "Transfer the model weights to the external SSD.",
+    "Install the latest security update before rebooting.",
+    "Always update the lockfile after bumping a dependency.",
+    "Schedule an automatic upgrade during the maintenance window.",
+    "We plan to upgrade the Rust toolchain next sprint.",
+    "Verify the file upload completed without corruption.",
+    "Upload the release wheels directly to PyPI.",
+    "Review the quarterly export report in the spreadsheet.",
+    "Export the quantized weights to a safetensors bundle.",
+    "Remove the unused import from the Python module.",
+    "Import the library and call normalize directly.",
+    "Monitor the sudden increase in memory usage.",
+    "Batching requests will increase overall throughput.",
+    "Apply a ten percent discount at checkout.",
+    "Do not discount simple rule-based solutions too quickly.",
+    "Inspect the compact binary format in the spec.",
+    "Compact the conversation history when context fills up.",
+    "Add an explicit override for ambiguous brand names.",
+    "Environment variables override values in the config file.",
+)
 
 
 def _norm_word(w: str) -> str:
@@ -224,8 +408,14 @@ def load_public_domain_sentences(cache_dir: Path) -> list[str]:
 
 
 def align_spacy_to_pokka(nlp, texts: list[str]) -> list[tuple[list[str], list[str]]]:
-    dataset: list[tuple[list[str], list[str]]] = []
-    for doc in nlp.pipe(texts, batch_size=256):
+    # Process length-sorted batches to minimize transformer padding waste, then restore order.
+    indexed = sorted(enumerate(texts), key=lambda kv: len(kv[1]))
+    sorted_texts = [t for _, t in indexed]
+    aligned_by_idx: list[tuple[list[str], list[str]] | None] = [None] * len(texts)
+    t_start = time.perf_counter()
+    for done, ((orig_idx, _), doc) in enumerate(
+        zip(indexed, nlp.pipe(sorted_texts, batch_size=64)), start=1
+    ):
         text = doc.text
         sp_toks = [
             (t.idx, t.idx + len(t.text), SPACY_TAG_MAP.get(t.tag_, t.tag_)) for t in doc
@@ -256,8 +446,11 @@ def align_spacy_to_pokka(nlp, texts: list[str]) -> list[tuple[list[str], list[st
             toks.append(tok)
             tags.append(tag)
         if len(toks) >= 2:
-            dataset.append((toks, tags))
-    return dataset
+            aligned_by_idx[orig_idx] = (toks, tags)
+        if done % 20_000 == 0:
+            elapsed = time.perf_counter() - t_start
+            print(f"  tagged {done:,}/{len(texts):,} sents ({done / elapsed:.0f} sents/s)", flush=True)
+    return [row for row in aligned_by_idx if row is not None]
 
 
 def train_averaged_perceptron(
@@ -470,10 +663,32 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, default=DEFAULT_OUT)
     p.add_argument("--cache-dir", type=Path, default=Path("/tmp/pokka_pos_build_cache"))
+    p.add_argument(
+        "--teacher",
+        default="en_core_web_trf",
+        help="MIT-licensed spaCy English teacher model (default: en_core_web_trf; also supports en_core_web_lg / en_core_web_sm)",
+    )
+    p.add_argument(
+        "--profile",
+        choices=("full", "compact"),
+        default="full",
+        help="Weight pruning profile: 'full' (~1.25 MB general + heteronyms) or 'compact' (~450 KB heteronym-focused)",
+    )
     p.add_argument("--n-iter", type=int, default=6)
-    p.add_argument("--min-abs", type=float, default=1.45)
-    p.add_argument("--het-min-abs", type=float, default=0.25)
+    p.add_argument("--min-abs", type=float, default=None)
+    p.add_argument("--het-min-abs", type=float, default=None)
+    p.add_argument(
+        "--modern-repeat",
+        type=int,
+        default=20,
+        help="Training upsample factor for modern conversational/tech heteronym sentences (train split only)",
+    )
     args = p.parse_args()
+
+    min_abs = args.min_abs if args.min_abs is not None else (1.45 if args.profile == "full" else 3.2)
+    het_min_abs = (
+        args.het_min_abs if args.het_min_abs is not None else (0.25 if args.profile == "full" else 0.30)
+    )
 
     en_us = json.load(gzip.open(EN_US_DICT, "rt", encoding="utf-8"))
     het_words = {k.lower() for k, v in en_us.items() if isinstance(v, dict)}
@@ -481,23 +696,42 @@ def main() -> None:
     t0 = time.perf_counter()
     print("Loading public-domain English sentences...", flush=True)
     raw_sents = load_public_domain_sentences(args.cache_dir)
-    print(f"Loaded {len(raw_sents):,} sentences in {time.perf_counter() - t0:.1f}s", flush=True)
-
-    print("Tagging with MIT-licensed spaCy en_core_web_sm...", flush=True)
-    t1 = time.perf_counter()
-    nlp = spacy.load("en_core_web_sm", disable=["ner", "parser", "lemmatizer"])
-    assert nlp.meta.get("license") == "MIT", f"Unexpected license: {nlp.meta.get('license')}"
-    dataset = align_spacy_to_pokka(nlp, raw_sents)
-    n_tokens = sum(len(t) for t, _ in dataset)
+    modern_sents = list(MODERN_CONVERSATIONAL_SENTS)
     print(
-        f"Aligned {len(dataset):,} sentences ({n_tokens:,} tokens) in {time.perf_counter() - t1:.1f}s",
+        f"Loaded {len(raw_sents):,} public-domain + {len(modern_sents):,} modern CC0 sentences in {time.perf_counter() - t0:.1f}s",
         flush=True,
     )
 
-    # Deterministic 95/5 split for held-out evaluation
+    spacy.prefer_gpu()
+    print(f"Tagging with MIT-licensed spaCy {args.teacher}...", flush=True)
+    t1 = time.perf_counter()
+    nlp = spacy.load(args.teacher, disable=["ner", "parser", "lemmatizer"])
+    assert nlp.meta.get("license") == "MIT", f"Unexpected license: {nlp.meta.get('license')}"
+    pd_cache = args.cache_dir / f"tagged_pd_{args.teacher}_{len(raw_sents)}.json.gz"
+    if pd_cache.is_file():
+        dataset = json.load(gzip.open(pd_cache, "rt", encoding="utf-8"))
+        print(f"Loaded cached {len(dataset):,} tagged PD sentences from {pd_cache}", flush=True)
+    else:
+        dataset = align_spacy_to_pokka(nlp, raw_sents)
+        with gzip.open(pd_cache, "wt", encoding="utf-8") as fh:
+            json.dump(dataset, fh)
+    modern_dataset = align_spacy_to_pokka(nlp, modern_sents)
+    n_tokens = sum(len(t) for t, _ in dataset) + sum(len(t) for t, _ in modern_dataset)
+    print(
+        f"Aligned {len(dataset):,} PD + {len(modern_dataset):,} modern sentences ({n_tokens:,} tokens) in {time.perf_counter() - t1:.1f}s",
+        flush=True,
+    )
+
+    # Deterministic 95/5 split for held-out evaluation (keep modern dev clean from train upsampling!)
     dev = dataset[::20]
     train = [x for i, x in enumerate(dataset) if i % 20 != 0]
-    print(f"Split: train={len(train):,} sents, held-out dev={len(dev):,} sents", flush=True)
+    modern_dev = modern_dataset[::5]
+    modern_train = [x for i, x in enumerate(modern_dataset) if i % 5 != 0]
+    train.extend(modern_train * max(1, args.modern_repeat))
+    print(
+        f"Split: train={len(train):,} sents, held-out PD dev={len(dev):,} sents, held-out modern dev={len(modern_dev):,} sents",
+        flush=True,
+    )
 
     classes, tagdict, weights = train_averaged_perceptron(
         train, het_words, n_iter=args.n_iter, seed=42
@@ -508,20 +742,25 @@ def main() -> None:
         tagdict,
         weights,
         het_words,
-        min_abs=args.min_abs,
-        het_min_abs=args.het_min_abs,
+        min_abs=min_abs,
+        het_min_abs=het_min_abs,
     )
 
     # Held-out dev evaluation (overall + specifically on Misaki heteronyms)
-    dev_ok = dev_tot = het_ok = het_tot = 0
-    for toks, gold in dev:
-        pred = predict(toks, classes, tagdict, q_weights)
-        for tok, p_tag, g_tag in zip(toks, pred, gold):
-            dev_ok += p_tag == g_tag
-            dev_tot += 1
-            if tok.lower() in het_words:
-                het_ok += p_tag == g_tag
-                het_tot += 1
+    def eval_split(split):
+        ok = tot = h_ok = h_tot = 0
+        for toks, gold in split:
+            pred = predict(toks, classes, tagdict, q_weights)
+            for tok, p_tag, g_tag in zip(toks, pred, gold):
+                ok += p_tag == g_tag
+                tot += 1
+                if tok.lower() in het_words:
+                    h_ok += p_tag == g_tag
+                    h_tot += 1
+        return ok, tot, h_ok, h_tot
+
+    dev_ok, dev_tot, het_ok, het_tot = eval_split(dev)
+    m_ok, m_tot, mh_ok, mh_tot = eval_split(modern_dev)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.out.with_suffix(args.out.suffix + ".tmp")
@@ -530,14 +769,14 @@ def main() -> None:
     sha = hashlib.sha256(gz).hexdigest()
 
     print(
-        f"\nWrote {args.out}\n"
-        f"  size:     {stats['gz_bytes']:,} bytes ({stats['gz_bytes'] / 1e6:.3f} MB gzipped, "
+        f"\nWrote {args.out} (teacher={args.teacher}, profile={args.profile})\n"
+        f"  size:       {stats['gz_bytes']:,} bytes ({stats['gz_bytes'] / 1e6:.3f} MB gzipped, "
         f"{stats['raw_bytes'] / 1e6:.2f} MB raw)\n"
-        f"  sha256:   {sha}\n"
-        f"  model:    {stats['n_classes']} classes, {stats['n_tagdict']:,} tagdict, "
+        f"  sha256:     {sha}\n"
+        f"  model:      {stats['n_classes']} classes, {stats['n_tagdict']:,} tagdict, "
         f"{stats['n_features']:,} features, {stats['n_weights']:,} int8 weights\n"
-        f"  dev acc:  {100.0 * dev_ok / dev_tot:.2f}% ({dev_ok:,}/{dev_tot:,})\n"
-        f"  dev het:  {100.0 * het_ok / het_tot:.2f}% ({het_ok:,}/{het_tot:,})",
+        f"  PD dev:     {100.0 * dev_ok / dev_tot:.2f}% ({dev_ok:,}/{dev_tot:,}) | het: {100.0 * het_ok / het_tot:.2f}% ({het_ok:,}/{het_tot:,})\n"
+        f"  modern dev: {100.0 * m_ok / m_tot:.2f}% ({m_ok:,}/{m_tot:,}) | het: {100.0 * mh_ok / mh_tot:.2f}% ({mh_ok:,}/{mh_tot:,})",
         flush=True,
     )
 

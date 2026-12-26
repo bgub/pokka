@@ -1,5 +1,7 @@
+import { useReactive } from "@bgub/fig";
 import { createRootRouteWithContext, HeadContent, Link, Outlet } from "@bgub/fig-tanstack-router";
 import { StartScripts, type StartDataContext } from "@bgub/fig-tanstack-start";
+import { inject } from "@vercel/analytics";
 import { SiteFooter } from "../components/Sponsor";
 import styles from "../styles.css?url";
 
@@ -9,6 +11,10 @@ export const Route = createRootRouteWithContext<StartDataContext>()({
 });
 
 function Document() {
+  useReactive((): undefined => {
+    inject({ mode: import.meta.env.DEV ? "development" : "production" });
+  }, []);
+
   return (
     <html lang="en">
       <head>

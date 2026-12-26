@@ -5,18 +5,111 @@
 //! `wasm32-unknown-unknown` with exact `i32` integer scoring over `i8` weights.
 
 use flate2::read::GzDecoder;
-use std::collections::HashMap;
+use regex::Regex;
 use std::io::Read;
+use std::sync::OnceLock;
 
-const NON_POS_KEYS: &[&str] = &[
-    "STRONG",
-    "CONSONANT",
-    "VOWEL",
-    "ARGUE",
-    "DRAIN",
-    "SEW",
-    "None",
-];
+/// Tokenize English text into the word + punctuation stream expected by [`EnPosTagger::tag`].
+///
+/// Matches contractions and hyphenated words (`don't`, `well-read`) as single tokens and
+/// splits punctuation into individual tokens.
+pub fn tokenize_en(text: &str) -> Vec<&str> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"[A-Za-z\u{00C0}-\u{00D6}\u{00D8}-\u{00F6}\u{00F8}-\u{00FF}]+(?:['-][A-Za-z\u{00C0}-\u{00D6}\u{00D8}-\u{00F6}\u{00F8}-\u{00FF}]+)*|\S")
+            .unwrap()
+    });
+    re.find_iter(text).map(|m| m.as_str()).collect()
+}
+
+/// Optional Misaki-dictionary heteronym resolution helpers built on top of [`EnPosTagger`].
+pub mod misaki {
+    use std::collections::HashMap;
+
+    const NON_POS_KEYS: &[&str] = &[
+        "STRONG",
+        "CONSONANT",
+        "VOWEL",
+        "ARGUE",
+        "DRAIN",
+        "SEW",
+        "None",
+    ];
+
+    /// Return true if a Misaki dict entry is POS-keyed (and not semantic/phonological/weak-strong).
+    pub fn is_resolvable_heteronym(entry: &HashMap<String, Option<String>>) -> bool {
+        !entry.keys().any(|k| NON_POS_KEYS.contains(&k.as_str()))
+    }
+
+    /// Resolve a Misaki heteronym dict using a Penn Treebank POS tag.
+    ///
+    /// Mirrors `pokka.frontend.pos_tagger.resolve_en_heteronym` bit-for-bit.
+    pub fn resolve_en_heteronym<'a>(
+        word: &str,
+        entry: &'a HashMap<String, Option<String>>,
+        tag: &str,
+        next_word: Option<&str>,
+    ) -> Option<&'a str> {
+        if !is_resolvable_heteronym(entry) {
+            return None;
+        }
+
+        let low = word.to_lowercase();
+
+        // `used`: /jˈust/ ONLY when immediately followed by "to" (case-insensitive);
+        // otherwise /jˈuzd/ ("He used a hammer").
+        if low == "used" {
+            let key = if next_word.is_some_and(|nw| nw.eq_ignore_ascii_case("to")) {
+                "VBD"
+            } else {
+                "DEFAULT"
+            };
+            return entry.get(key).and_then(|v| v.as_deref());
+        }
+
+        // `Polish` vs `polish`: capitalized `Polish` -> /pˈOlɪʃ/ unless verb ("Polish the silver");
+        // lowercase `polish` (verb or noun, e.g. "nail polish") -> /pˈɑlɪʃ/.
+        if low == "polish" {
+            let key = if word == "Polish" && !tag.starts_with("VB") {
+                "ADJ"
+            } else {
+                "VERB"
+            };
+            return entry.get(key).and_then(|v| v.as_deref());
+        }
+
+        // Exact PTB tag first (VBD, VBN, DT only — intentionally excluding VBP so
+        // present non-3sg "I read books" uses DEFAULT /ɹˈid/ instead of past tense).
+        if matches!(tag, "VBD" | "VBN" | "DT") {
+            if let Some(val) = entry.get(tag) {
+                return val.as_deref();
+            }
+        }
+
+        // Coarse Penn Treebank -> Misaki tag mapping.
+        let mapped = if tag.starts_with("NN") {
+            Some("NOUN")
+        } else if tag.starts_with("VB") {
+            Some("VERB")
+        } else if tag.starts_with("JJ") {
+            Some("ADJ")
+        } else if tag.starts_with("RB") {
+            Some("ADV")
+        } else {
+            None
+        };
+
+        if let Some(mkey) = mapped {
+            if let Some(val) = entry.get(mkey) {
+                return val.as_deref();
+            }
+        }
+
+        entry.get("DEFAULT").and_then(|v| v.as_deref())
+    }
+}
+
+pub use misaki::{is_resolvable_heteronym, resolve_en_heteronym};
 
 fn norm_word(w: &str) -> String {
     let b = w.as_bytes();
@@ -73,78 +166,44 @@ fn first_char_str(s: &str) -> &str {
     }
 }
 
-/// Return true if a Misaki dict entry is POS-keyed (and not semantic/phonological/weak-strong).
-pub fn is_resolvable_heteronym(entry: &HashMap<String, Option<String>>) -> bool {
-    !entry
-        .keys()
-        .any(|k| NON_POS_KEYS.contains(&k.as_str()))
+struct Cursor<'a> {
+    data: &'a [u8],
+    pos: usize,
 }
 
-/// Resolve a Misaki heteronym dict using a Penn Treebank POS tag.
-///
-/// Mirrors `pokka.frontend.pos_tagger.resolve_en_heteronym` bit-for-bit.
-pub fn resolve_en_heteronym<'a>(
-    word: &str,
-    entry: &'a HashMap<String, Option<String>>,
-    tag: &str,
-    next_word: Option<&str>,
-) -> Option<&'a str> {
-    if !is_resolvable_heteronym(entry) {
-        return None;
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
     }
 
-    let low = word.to_lowercase();
-
-    // `used`: /jˈust/ ONLY when immediately followed by "to" (case-insensitive);
-    // otherwise /jˈuzd/ ("He used a hammer").
-    if low == "used" {
-        let key = if next_word.is_some_and(|nw| nw.eq_ignore_ascii_case("to")) {
-            "VBD"
-        } else {
-            "DEFAULT"
-        };
-        return entry.get(key).and_then(|v| v.as_deref());
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&e| e <= self.data.len())
+            .ok_or_else(|| "Unexpected EOF in en_pos binary".to_string())?;
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
     }
 
-    // `Polish` vs `polish`: capitalized `Polish` -> /pˈOlɪʃ/ unless verb ("Polish the silver");
-    // lowercase `polish` (verb or noun, e.g. "nail polish") -> /pˈɑlɪʃ/.
-    if low == "polish" {
-        let key = if word == "Polish" && !tag.starts_with("VB") {
-            "ADJ"
-        } else {
-            "VERB"
-        };
-        return entry.get(key).and_then(|v| v.as_deref());
+    fn read_u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
     }
 
-    // Exact PTB tag first (VBD, VBN, DT only — intentionally excluding VBP so
-    // present non-3sg "I read books" uses DEFAULT /ɹˈid/ instead of past tense).
-    if matches!(tag, "VBD" | "VBN" | "DT") {
-        if let Some(val) = entry.get(tag) {
-            return val.as_deref();
-        }
+    fn read_u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
 
-    // Coarse Penn Treebank -> Misaki tag mapping.
-    let mapped = if tag.starts_with("NN") {
-        Some("NOUN")
-    } else if tag.starts_with("VB") {
-        Some("VERB")
-    } else if tag.starts_with("JJ") {
-        Some("ADJ")
-    } else if tag.starts_with("RB") {
-        Some("ADV")
-    } else {
-        None
-    };
-
-    if let Some(mkey) = mapped {
-        if let Some(val) = entry.get(mkey) {
-            return val.as_deref();
-        }
+    fn read_u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
 
-    entry.get("DEFAULT").and_then(|v| v.as_deref())
+    fn read_utf8(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let raw = self.take(len)?;
+        std::str::from_utf8(raw).map_err(|e| format!("Invalid UTF-8 in en_pos binary: {e}"))?;
+        Ok(raw)
+    }
 }
 
 pub struct EnPosTagger {
@@ -160,6 +219,24 @@ pub struct EnPosTagger {
 }
 
 impl EnPosTagger {
+    /// Load a `PPOS` v1 binary file (raw or gzip-compressed) from disk.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        let bytes = std::fs::read(path.as_ref())
+            .map_err(|e| format!("Failed to read {}: {e}", path.as_ref().display()))?;
+        Self::from_bytes(&bytes)
+    }
+
+    /// Return a lazily initialized singleton using the embedded `en_pos.bin.gz` model.
+    #[cfg(feature = "embedded-en-pos")]
+    pub fn embedded() -> &'static Self {
+        static TAGGER: OnceLock<EnPosTagger> = OnceLock::new();
+        TAGGER.get_or_init(|| {
+            const BYTES: &[u8] = include_bytes!("../../../pokka/frontend/assets/en_pos.bin.gz");
+            Self::from_bytes(BYTES).expect("embedded en_pos.bin.gz is valid PPOS v1")
+        })
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let owned;
         let data: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
@@ -173,92 +250,56 @@ impl EnPosTagger {
             bytes
         };
 
-        if data.len() < 8 || &data[..4] != b"PPOS" {
+        let mut cur = Cursor::new(data);
+        if cur.take(4).ok() != Some(b"PPOS".as_slice()) {
             return Err("Invalid en_pos binary header (expected PPOS magic)".to_string());
         }
-        let version = data[4];
-        let flags = data[5];
+        let version = cur.read_u8()?;
+        let flags = cur.read_u8()?;
         if version != 1 || flags != 0 {
             return Err(format!("Unsupported PPOS version={version} flags={flags}"));
         }
-        let n_classes = u16::from_le_bytes([data[6], data[7]]) as usize;
-        let mut pos = 8usize;
-
-        let read_slice = |pos: &mut usize, len: usize| -> Result<&[u8], String> {
-            if *pos + len > data.len() {
-                return Err("Unexpected EOF in en_pos binary".to_string());
-            }
-            let raw = &data[*pos..*pos + len];
-            std::str::from_utf8(raw).map_err(|e| format!("Invalid UTF-8 in en_pos binary: {e}"))?;
-            *pos += len;
-            Ok(raw)
-        };
+        let n_classes = cur.read_u16()? as usize;
 
         let mut classes = Vec::with_capacity(n_classes);
         for _ in 0..n_classes {
-            if pos >= data.len() {
-                return Err("Unexpected EOF reading classes".to_string());
-            }
-            let clen = data[pos] as usize;
-            pos += 1;
-            let raw = read_slice(&mut pos, clen)?;
+            let clen = cur.read_u8()? as usize;
+            let raw = cur.read_utf8(clen)?;
             classes.push(std::str::from_utf8(raw).unwrap().to_string());
         }
 
         let mut arena = Vec::with_capacity(data.len() / 2);
 
-        if pos + 4 > data.len() {
-            return Err("Unexpected EOF reading tagdict count".to_string());
-        }
-        let n_tagdict = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
+        let n_tagdict = cur.read_u32()? as usize;
         let mut tagdict = Vec::with_capacity(n_tagdict);
         for _ in 0..n_tagdict {
-            if pos + 2 > data.len() {
-                return Err("Unexpected EOF reading tagdict entry".to_string());
-            }
-            let wlen = data[pos];
-            let tag_idx = data[pos + 1];
-            pos += 2;
+            let wlen = cur.read_u8()?;
+            let tag_idx = cur.read_u8()?;
             if (tag_idx as usize) >= n_classes {
                 return Err("Out-of-range tag_idx in tagdict".to_string());
             }
-            let raw = read_slice(&mut pos, wlen as usize)?;
+            let raw = cur.read_utf8(wlen as usize)?;
             let off = u32::try_from(arena.len()).map_err(|_| "en_pos arena overflow")?;
             arena.extend_from_slice(raw);
             tagdict.push((off, wlen, tag_idx));
         }
 
-        if pos + 4 > data.len() {
-            return Err("Unexpected EOF reading feature count".to_string());
-        }
-        let n_features = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
+        let n_features = cur.read_u32()? as usize;
         let mut feat_index = Vec::with_capacity(n_features);
         let mut weights_data = Vec::with_capacity(n_features * 3);
         for _ in 0..n_features {
-            if pos + 3 > data.len() {
-                return Err("Unexpected EOF reading feature header".to_string());
-            }
-            let flen = u16::from_le_bytes([data[pos], data[pos + 1]]);
-            let nw = data[pos + 2];
-            pos += 3;
-            let raw = read_slice(&mut pos, flen as usize)?;
+            let flen = cur.read_u16()?;
+            let nw = cur.read_u8()?;
+            let raw = cur.read_utf8(flen as usize)?;
             let off = u32::try_from(arena.len()).map_err(|_| "en_pos arena overflow")?;
             arena.extend_from_slice(raw);
             let start = weights_data.len() as u32;
-            let need = (nw as usize) * 2;
-            if pos + need > data.len() {
-                return Err("Unexpected EOF reading feature weights".to_string());
-            }
-            for _ in 0..nw {
-                let ci = data[pos];
-                let w = data[pos + 1] as i8;
-                pos += 2;
+            let weight_bytes = cur.take((nw as usize) * 2)?;
+            for &[ci, w] in weight_bytes.as_chunks::<2>().0 {
                 if (ci as usize) >= n_classes {
                     return Err("Out-of-range class index in weights".to_string());
                 }
-                weights_data.push((ci, w));
+                weights_data.push((ci, w as i8));
             }
             feat_index.push((off, flen, start, nw));
         }
@@ -390,11 +431,19 @@ impl EnPosTagger {
         }
         out
     }
+
+    /// Convenience helper: tokenize raw English text with [`tokenize_en`] and return `(token, tag)` pairs.
+    pub fn tag_text<'a>(&'a self, text: &'a str) -> Vec<(&'a str, &'a str)> {
+        let tokens = tokenize_en(text);
+        let tags = self.tag(&tokens);
+        tokens.into_iter().zip(tags).collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn map_of(pairs: &[(&str, Option<&str>)]) -> HashMap<String, Option<String>> {
         pairs
@@ -520,5 +569,19 @@ mod tests {
 
         let tagger = EnPosTagger::from_bytes(&raw).unwrap();
         assert_eq!(tagger.tag(&["cat", "run"]), vec!["NN", "VB"]);
+        assert_eq!(
+            tokenize_en("She's well-read, isn't she?"),
+            vec!["She's", "well-read", ",", "isn't", "she", "?"]
+        );
+    }
+
+    #[cfg(feature = "embedded-en-pos")]
+    #[test]
+    fn test_embedded_en_pos_heteronyms() {
+        let tagger = EnPosTagger::embedded();
+        let past = tagger.tag_text("She read the entire book yesterday.");
+        assert_eq!(past[1], ("read", "VBD"));
+        let pres = tagger.tag_text("I read books every morning.");
+        assert_eq!(pres[1], ("read", "VBP"));
     }
 }

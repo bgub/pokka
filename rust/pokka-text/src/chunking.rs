@@ -1,17 +1,6 @@
-//! Sentence and clause boundaries shared by native, Python and WASM inference.
+//! Abbreviation- and punctuation-aware sentence and clause chunking for TTS.
 use regex::Regex;
 use std::sync::OnceLock;
-
-/// Recommended per-chunk token budget by language.
-/// Cantonese (`yue`) emits 3 phonetic tokens per character (onset + rime + tone)
-/// and has an ~8s training-segment EOS prior, so capping chunks at 110 tokens
-/// splits multi-clause sentences cleanly at commas and prevents early EOS.
-pub fn default_max_tokens(language: &str) -> usize {
-    match language {
-        "yue" => 110,
-        _ => 280,
-    }
-}
 
 fn sentences(text: &str) -> Vec<&str> {
     static ABBREV: OnceLock<Regex> = OnceLock::new();
@@ -123,6 +112,19 @@ pub fn split<E>(
         }
     }
     Ok(chunks)
+}
+
+/// Convenience wrapper around [`split`] using Unicode scalar character count as the budget.
+pub fn split_by_chars(
+    text: &str,
+    max_chars: usize,
+    by_sentence: bool,
+    min_chars: usize,
+) -> Vec<(String, bool)> {
+    split(text, max_chars, by_sentence, min_chars, |s| {
+        Ok::<_, std::convert::Infallible>(s.chars().count())
+    })
+    .unwrap()
 }
 
 #[cfg(test)]

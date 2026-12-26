@@ -5,10 +5,10 @@
 //! and codes/abbreviations (including bgub/pokka#3).
 
 use super::common::{
-    collapse_ws, is_latin_alnum_or_slash, next_char, normalize_codes_and_phones,
-    normalize_numeric_dates, normalize_numeric_ranges, normalize_unicode_minus,
-    normalize_web_files_versions, normalize_zero_padded_hyphen_codes, preceded_by_any_word,
-    prev_char, replace_bounded, strip_space_seps, HardTextLang,
+    collapse_ws, decode_superscript_int, digits_to_words, is_latin_alnum_or_slash, next_char,
+    normalize_codes_and_phones, normalize_numeric_dates, normalize_numeric_ranges,
+    normalize_unicode_minus, normalize_web_files_versions, normalize_zero_padded_hyphen_codes,
+    preceded_by_any_word, prev_char, replace_bounded, strip_space_seps, HardTextLang,
 };
 use regex::{Captures, Regex};
 use std::collections::HashMap;
@@ -388,11 +388,7 @@ fn cs_ordinal(n: u32, form: CsOrdForm) -> String {
 }
 
 fn cs_digits_to_words(s: &str) -> String {
-    s.bytes()
-        .filter(u8::is_ascii_digit)
-        .map(|b| CS_ONES[(b - b'0') as usize])
-        .collect::<Vec<_>>()
-        .join(" ")
+    digits_to_words(s, CS_ONES, " ")
 }
 
 /// Czech decimal: `1,5` -> `jedna celá pět`, `0,25` -> `nula celá dvacet pět`,
@@ -505,7 +501,16 @@ fn cs_roman_to_u32(s: &str) -> Option<u32> {
 
 struct CsTables {
     /// Unit map: unit -> (1, 2..4, 5+, decimal gen.sg, gender for 1/2)
-    units: HashMap<&'static str, (&'static str, &'static str, &'static str, &'static str, CsGender)>,
+    units: HashMap<
+        &'static str,
+        (
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            CsGender,
+        ),
+    >,
     re_tel: Regex,
     re_psc: Regex,
     re_paragraf: Regex,
@@ -635,7 +640,10 @@ fn cs_tables() -> &'static CsTables {
             re_div_eq: Regex::new(r"\b(\d+)\s*:\s*(\d+)\s*=\s*(\d+)\b").unwrap(),
             re_sqrt_eq: Regex::new(r"√(\d+)(?:\s*=\s*(\d+))?").unwrap(),
             re_pi_r2_eq: Regex::new(r"π([a-zA-Z])²(?:\s*=\s*(\d+))?").unwrap(),
-            re_pow_neg: Regex::new(r"\b(\d+)⁻([¹²³⁴⁵⁶⁷⁸⁹])").unwrap(),
+            re_pow_neg: Regex::new(
+                r"\b(\d+)⁻([\u{2070}\u{00B9}\u{00B2}\u{00B3}\u{2074}-\u{2079}]+)",
+            )
+            .unwrap(),
             re_pow_pos: Regex::new(r"\b(\d+)([²³])").unwrap(),
             re_cmp_num: Regex::new(r"\b([a-zA-Z])\s*(≥|≤)\s*(\d+)\b").unwrap(),
             re_math_eq: Regex::new(r"\s*=\s*(\d+)\b").unwrap(),
@@ -701,7 +709,10 @@ fn cs_speak_kc(num_s: &str) -> String {
     } else {
         let n_int: i128 = body.parse().unwrap_or(0);
         let unit = cs_plural(n_int, "koruna", "koruny", "korun");
-        format!("{pref}{} {unit}", cs_int_gender(n_int, CsGender::Fem, false))
+        format!(
+            "{pref}{} {unit}",
+            cs_int_gender(n_int, CsGender::Fem, false)
+        )
     }
 }
 
@@ -723,7 +734,10 @@ fn cs_speak_eur(num_s: &str) -> String {
     } else {
         let n_int: i128 = body.parse().unwrap_or(0);
         let unit = cs_plural(n_int, "euro", "eura", "eur");
-        format!("{pref}{} {unit}", cs_int_gender(n_int, CsGender::Neut, false))
+        format!(
+            "{pref}{} {unit}",
+            cs_int_gender(n_int, CsGender::Neut, false)
+        )
     }
 }
 
@@ -745,7 +759,10 @@ fn cs_speak_usd(num_s: &str) -> String {
     } else {
         let n_int: i128 = body.parse().unwrap_or(0);
         let unit = cs_plural(n_int, "dolar", "dolary", "dolarů");
-        format!("{pref}{} {unit}", cs_int_gender(n_int, CsGender::Masc, true))
+        format!(
+            "{pref}{} {unit}",
+            cs_int_gender(n_int, CsGender::Masc, true)
+        )
     }
 }
 
@@ -791,7 +808,10 @@ pub fn normalize_cs(text: &str) -> String {
         .replace_all(&s, |c: &Captures| {
             let p = cs_int_to_words(c[1].parse().unwrap_or(0));
             if let Some(o) = c.get(2) {
-                format!("paragraf {p}, odstavec {}", cs_int_to_words(o.as_str().parse().unwrap_or(0)))
+                format!(
+                    "paragraf {p}, odstavec {}",
+                    cs_int_to_words(o.as_str().parse().unwrap_or(0))
+                )
             } else {
                 format!("paragraf {p}")
             }
@@ -850,7 +870,10 @@ pub fn normalize_cs(text: &str) -> String {
             let p: u32 = c[1].parse().unwrap_or(1);
             let st: u32 = c[2].parse().unwrap_or(19);
             let pw = if p == 1 { "první" } else { "druhé" };
-            format!("{pw} polovině {} století", cs_ordinal(st, CsOrdForm::GenMasc))
+            format!(
+                "{pw} polovině {} století",
+                cs_ordinal(st, CsOrdForm::GenMasc)
+            )
         })
         .into_owned();
     let s = t
@@ -963,7 +986,10 @@ pub fn normalize_cs(text: &str) -> String {
             let var = cfg.letter_name(c[1].chars().next().unwrap());
             if let Some(rhs) = c.get(2) {
                 let n: i128 = rhs.as_str().parse().unwrap_or(0);
-                format!("pí {var} na druhou se rovná {}", cs_int_case(n, CsCase::Dat))
+                format!(
+                    "pí {var} na druhou se rovná {}",
+                    cs_int_case(n, CsCase::Dat)
+                )
             } else {
                 format!("pí {var} na druhou")
             }
@@ -1008,7 +1034,10 @@ pub fn normalize_cs(text: &str) -> String {
             };
             let head = format!("odmocnina {prep} {}", cs_int_case(a, CsCase::GenLoc));
             if let Some(rhs) = c.get(2) {
-                format!("{head} se rovná {}", cs_int_case(rhs.as_str().parse().unwrap_or(0), CsCase::Dat))
+                format!(
+                    "{head} se rovná {}",
+                    cs_int_case(rhs.as_str().parse().unwrap_or(0), CsCase::Dat)
+                )
             } else {
                 head
             }
@@ -1018,18 +1047,15 @@ pub fn normalize_cs(text: &str) -> String {
         .re_pow_neg
         .replace_all(&s, |c: &Captures| {
             let base = cs_int_to_words(c[1].parse().unwrap_or(0));
-            let exp: u32 = match &c[2] {
-                "¹" => 1,
-                "²" => 2,
-                "³" => 3,
-                "⁴" => 4,
-                "⁵" => 5,
-                "⁶" => 6,
-                "⁷" => 7,
-                "⁸" => 8,
-                _ => 9,
-            };
-            format!("{base} na minus {}", cs_ordinal(exp, CsOrdForm::FemIns))
+            let exp = decode_superscript_int(&c[2]).map(|(_, v)| v).unwrap_or(0);
+            if (1..=20).contains(&exp) {
+                format!(
+                    "{base} na minus {}",
+                    cs_ordinal(exp as u32, CsOrdForm::FemIns)
+                )
+            } else {
+                format!("{base} na minus {}", cs_int_to_words(exp))
+            }
         })
         .into_owned();
     let s = t
@@ -1066,7 +1092,10 @@ pub fn normalize_cs(text: &str) -> String {
     let s = t
         .re_math_eq
         .replace_all(&s, |c: &Captures| {
-            format!(" se rovná {}", cs_int_case(c[1].parse().unwrap_or(0), CsCase::Dat))
+            format!(
+                " se rovná {}",
+                cs_int_case(c[1].parse().unwrap_or(0), CsCase::Dat)
+            )
         })
         .into_owned();
     let s = t
@@ -1172,7 +1201,10 @@ pub fn normalize_cs(text: &str) -> String {
             let body = strip_space_seps(&c[1]);
             if let Some(ip) = body.strip_suffix(",5") {
                 let n: i128 = ip.parse().unwrap_or(0);
-                return format!("{} a půl miliardy korun", cs_int_gender(n, CsGender::Fem, false));
+                return format!(
+                    "{} a půl miliardy korun",
+                    cs_int_gender(n, CsGender::Fem, false)
+                );
             }
             if body.contains(',') {
                 format!("{} miliardy korun", cs_decimal_to_words(&body))
@@ -1194,7 +1226,10 @@ pub fn normalize_cs(text: &str) -> String {
             };
             if let Some(ip) = body.strip_suffix(",5") {
                 let n: i128 = ip.parse().unwrap_or(0);
-                return format!("{} a půl milionu {cur}", cs_int_gender(n, CsGender::Masc, true));
+                return format!(
+                    "{} a půl milionu {cur}",
+                    cs_int_gender(n, CsGender::Masc, true)
+                );
             }
             if body.contains(',') {
                 format!("{} milionu {cur}", cs_decimal_to_words(&body))
@@ -1266,11 +1301,41 @@ pub fn normalize_cs(text: &str) -> String {
             if let Some(stem) = cs_compound_stem(n) {
                 let fem = noun.ends_with(['e', 'a', 'ě', 'ť', 'ž', 'š', 'č']);
                 let adj = match unit {
-                    "m" => if fem { "metrová" } else { "metrový" },
-                    "V" => if fem { "voltová" } else { "voltový" },
-                    "GB" => if fem { "gigabajtová" } else { "gigabajtový" },
-                    "MB" => if fem { "megabajtová" } else { "megabajtový" },
-                    _ => if fem { "terabajtová" } else { "terabajtový" },
+                    "m" => {
+                        if fem {
+                            "metrová"
+                        } else {
+                            "metrový"
+                        }
+                    }
+                    "V" => {
+                        if fem {
+                            "voltová"
+                        } else {
+                            "voltový"
+                        }
+                    }
+                    "GB" => {
+                        if fem {
+                            "gigabajtová"
+                        } else {
+                            "gigabajtový"
+                        }
+                    }
+                    "MB" => {
+                        if fem {
+                            "megabajtová"
+                        } else {
+                            "megabajtový"
+                        }
+                    }
+                    _ => {
+                        if fem {
+                            "terabajtová"
+                        } else {
+                            "terabajtový"
+                        }
+                    }
                 };
                 format!("{stem}{adj} {noun}")
             } else {

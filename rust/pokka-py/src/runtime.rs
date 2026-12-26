@@ -160,9 +160,17 @@ impl Runtime {
         ids: &[u32],
         voice: &[f32],
         params: &GenParams,
+        max_silence_samples: Option<usize>,
     ) -> Result<(Vec<f32>, GenStats), String> {
         let mut wave = Vec::new();
+        let mut monitor = max_silence_samples.map(pokka_core::SilenceStopMonitor::new);
         let stats = self.stream(ids, voice, params, |pcm| {
+            if let Some(mon) = &mut monitor {
+                if let Some(keep) = mon.check(pcm) {
+                    wave.extend_from_slice(&pcm[..keep]);
+                    return false;
+                }
+            }
             wave.extend_from_slice(pcm);
             true
         })?;

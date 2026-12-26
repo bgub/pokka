@@ -473,6 +473,7 @@ impl PokkaModel {
         let mut total_samples = 0usize;
         let mut first_emitted = false;
         let mut speech_started = false;
+        let mut cancelled = false;
         let mut ttfa_ms = 0.0f64;
         let mut decode_ms = 0.0f64;
         let mut vocos_ms = 0.0f64;
@@ -559,6 +560,7 @@ impl PokkaModel {
                     }
                     total_samples += pcm.len();
                     if !on_chunk(&pcm) {
+                        cancelled = true;
                         break;
                     }
                 }
@@ -566,27 +568,29 @@ impl PokkaModel {
         }
 
         // Flush leftover frames + Vocos lookahead tail
-        if buffered_frames > 0 {
-            let t_v = Timer::new();
-            let pcm = self
-                .vocos
-                .decode_step(&ws.denorm_buf, buffered_frames, &mut ws.vocos_state);
-            vocos_ms += t_v.ms();
-            if !pcm.is_empty() {
-                if !first_emitted {
-                    ttfa_ms = t_start.ms();
+        if !cancelled {
+            if buffered_frames > 0 {
+                let t_v = Timer::new();
+                let pcm = self
+                    .vocos
+                    .decode_step(&ws.denorm_buf, buffered_frames, &mut ws.vocos_state);
+                vocos_ms += t_v.ms();
+                if !pcm.is_empty() {
+                    if !first_emitted {
+                        ttfa_ms = t_start.ms();
+                    }
+                    total_samples += pcm.len();
+                    on_chunk(&pcm);
                 }
-                total_samples += pcm.len();
-                on_chunk(&pcm);
             }
-        }
-        {
-            let t_v = Timer::new();
-            let tail = self.vocos.flush(&mut ws.vocos_state);
-            vocos_ms += t_v.ms();
-            if !tail.is_empty() {
-                total_samples += tail.len();
-                on_chunk(&tail);
+            {
+                let t_v = Timer::new();
+                let tail = self.vocos.flush(&mut ws.vocos_state);
+                vocos_ms += t_v.ms();
+                if !tail.is_empty() {
+                    total_samples += tail.len();
+                    on_chunk(&tail);
+                }
             }
         }
 

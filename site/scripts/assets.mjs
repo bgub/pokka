@@ -23,9 +23,20 @@ async function prepare() {
     if (cached && digest(cached) === hash) continue;
     let data = await local(join(archive, file));
     if (!data) {
-      const response = await fetch(new URL(file, "https://pokka.bgub.dev/"));
-      if (!response.ok) throw new Error(file + " HTTP " + response.status);
-      data = new Uint8Array(await response.arrayBuffer());
+      const urls = [new URL(file, "https://pokka.bgub.dev/")];
+      if (file.startsWith("demo/pkg/")) {
+        urls.push(new URL(file.slice("demo/pkg/".length), "https://github.com/bgub/pokka/releases/latest/download/"));
+      }
+      for (const url of urls) {
+        const response = await fetch(url);
+        if (!response.ok) continue;
+        const candidate = new Uint8Array(await response.arrayBuffer());
+        if (digest(candidate) === hash) {
+          data = candidate;
+          break;
+        }
+      }
+      if (!data) throw new Error("Release checksum mismatch or missing asset for " + file);
     }
     if (digest(data) !== hash) throw new Error("Release checksum mismatch for " + file);
     await mkdir(dirname(out), { recursive: true });

@@ -1,0 +1,22 @@
+[package]
+name = "pokka-text"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Fast, zero-ML-dependency multilingual TTS text normalizer, sentence chunker, and compact English POS tagger (native + WASM)"
+repository = "https://github.com/bgub/pokka"
+homepage = "https://pokka.bgub.dev"
+keywords = ["tts", "text-normalization", "pos-tagger", "nlp", "wasm"]
+categories = ["text-processing", "internationalization"]
+
+[features]
+default = []
+# Embed the 1.29 MB permissively licensed English POS tagger (`en_pos.bin.gz`) into the binary.
+embedded-en-pos = []
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl", "unicode-bool", "perf"] }
+unicode-general-category = "1.1.0"
+unicode-normalization = "0.1"
+unicode-script = "0.5.9"

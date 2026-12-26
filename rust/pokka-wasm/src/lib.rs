@@ -1,7 +1,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use js_sys::{Float32Array, Function};
-use pokka_core::{apply_edge_fade, trim_chunk_silence, GenParams, PokkaFrontend, PokkaModel, StreamSilenceTrimmer};
+use pokka_core::{
+    apply_edge_fade, default_chunk_max_steps, short_chunk_silence_samples, trim_chunk_silence,
+    GenParams, PokkaFrontend, PokkaModel, SilenceStopMonitor, StreamSilenceTrimmer,
+};
 #[cfg(feature = "webgpu")]
 use pokka_core::WgpuEngine;
 use wasm_bindgen::prelude::*;
@@ -37,7 +40,7 @@ fn emit_pcm(on_chunk: &Function, samples: &[f32], total_samples: &mut usize) {
     let _ = on_chunk.call1(&JsValue::NULL, &arr);
 }
 
-type PreparedChunks<'a> = (usize, &'a [f32], Vec<(Vec<u32>, bool)>);
+type PreparedChunks<'a> = (usize, &'a [f32], Vec<(Vec<u32>, bool, Option<usize>)>);
 
 impl PokkaWasm {
     fn prepare_chunks<'a>(
@@ -56,21 +59,32 @@ impl PokkaWasm {
         let plan = self.frontend.split_text_for_tts(text, lang, eff_var, max_tok);
         let chunks = plan
             .into_iter()
-            .map(|(chunk_text, is_para)| (self.frontend.encode(lang, &chunk_text, eff_var), is_para))
+            .map(|(chunk_text, is_para)| {
+                let toks = self.frontend.encode(lang, &chunk_text, eff_var);
+                let max_sil = short_chunk_silence_samples(&chunk_text, toks.len());
+                (toks, is_para, max_sil)
+            })
             .collect();
         Ok((v_frames, v_lat, chunks))
     }
 
-    fn chunk_params(&self, temp: f32, chunk_frames: usize, seed: u32, ci: usize) -> GenParams {
+    fn chunk_params(
+        &self,
+        temp: f32,
+        chunk_frames: usize,
+        seed: u32,
+        ci: usize,
+        token_count: usize,
+    ) -> GenParams {
         let d = &self.model.config.defaults;
         GenParams {
             temp,
             eos_threshold: d.eos_threshold,
             steps_after_eos: d.steps_after_eos,
             min_steps_before_eos: d.min_steps_before_eos,
+            max_steps: default_chunk_max_steps(token_count),
             chunk_frames: chunk_frames.max(1),
             seed: seed as u64 + ci as u64,
-            ..GenParams::default()
         }
     }
 }
@@ -185,21 +199,33 @@ impl PokkaWasm {
         let mut total_samples = 0usize;
         let mut total_steps = 0usize;
 
-        for (ci, (toks, is_para)) in chunks.into_iter().enumerate() {
+        for (ci, (toks, is_para, max_sil)) in chunks.into_iter().enumerate() {
             if CANCEL.load(Ordering::Relaxed) {
                 break;
             }
-            let params = self.chunk_params(temp, chunk_frames, seed, ci);
+            let params = self.chunk_params(temp, chunk_frames, seed, ci, toks.len());
             let mut trimmer = StreamSilenceTrimmer::new(120);
+            let mut monitor = max_sil.map(SilenceStopMonitor::new);
             let st = self
                 .model
-                .stream_tokens(&toks, v_lat, v_frames, &params, None, |pcm| {
+                .stream_until(&toks, v_lat, v_frames, &params, None, |pcm| {
                     if CANCEL.load(Ordering::Relaxed) {
-                        return;
+                        return false;
+                    }
+                    if let Some(mon) = &mut monitor {
+                        if let Some(keep) = mon.check(pcm) {
+                            if keep > 0 {
+                                if let Some(trimmed) = trimmer.push(&pcm[..keep]) {
+                                    emit_pcm(on_chunk, &trimmed, &mut total_samples);
+                                }
+                            }
+                            return false;
+                        }
                     }
                     if let Some(trimmed) = trimmer.push(pcm) {
                         emit_pcm(on_chunk, &trimmed, &mut total_samples);
                     }
+                    true
                 });
             if CANCEL.load(Ordering::Relaxed) {
                 break;
@@ -234,9 +260,21 @@ impl PokkaWasm {
             self.prepare_chunks(text, lang, voice, variety.as_deref())?;
         let n_chunks = chunks.len();
         let mut out = Vec::new();
-        for (ci, (toks, is_para)) in chunks.into_iter().enumerate() {
-            let params = self.chunk_params(temp, chunk_frames, seed, ci);
-            let (wav_raw, _) = self.model.synthesize_tokens(&toks, v_lat, v_frames, &params, None);
+        for (ci, (toks, is_para, max_sil)) in chunks.into_iter().enumerate() {
+            let params = self.chunk_params(temp, chunk_frames, seed, ci, toks.len());
+            let mut wav_raw = Vec::new();
+            let mut monitor = max_sil.map(SilenceStopMonitor::new);
+            self.model
+                .stream_until(&toks, v_lat, v_frames, &params, None, |pcm| {
+                    if let Some(mon) = &mut monitor {
+                        if let Some(keep) = mon.check(pcm) {
+                            wav_raw.extend_from_slice(&pcm[..keep]);
+                            return false;
+                        }
+                    }
+                    wav_raw.extend_from_slice(pcm);
+                    true
+                });
             let mut wav = trim_chunk_silence(&wav_raw);
             apply_edge_fade(&mut wav, 120);
             out.extend_from_slice(&wav);
@@ -272,20 +310,32 @@ impl PokkaWasm {
         let mut total_samples = 0usize;
         let mut total_steps = 0usize;
 
-        for (ci, (toks, is_para)) in chunks.into_iter().enumerate() {
+        for (ci, (toks, is_para, max_sil)) in chunks.into_iter().enumerate() {
             if CANCEL.load(Ordering::Relaxed) {
                 break;
             }
             let mut trimmer = StreamSilenceTrimmer::new(120);
-            let params = self.chunk_params(temp, chunk_frames, seed, ci);
+            let mut monitor = max_sil.map(SilenceStopMonitor::new);
+            let params = self.chunk_params(temp, chunk_frames, seed, ci, toks.len());
             let stats = gpu
-                .stream_tokens_async(&self.model, &toks, v_lat, v_frames, &params, None, |pcm| {
+                .stream_until_async(&self.model, &toks, v_lat, v_frames, &params, None, |pcm| {
                     if CANCEL.load(Ordering::Relaxed) {
-                        return;
+                        return false;
+                    }
+                    if let Some(mon) = &mut monitor {
+                        if let Some(keep) = mon.check(pcm) {
+                            if keep > 0 {
+                                if let Some(trimmed) = trimmer.push(&pcm[..keep]) {
+                                    emit_pcm(&on_chunk, &trimmed, &mut total_samples);
+                                }
+                            }
+                            return false;
+                        }
                     }
                     if let Some(trimmed) = trimmer.push(pcm) {
                         emit_pcm(&on_chunk, &trimmed, &mut total_samples);
                     }
+                    true
                 })
                 .await
                 .map_err(|e| JsValue::from_str(&e))?;

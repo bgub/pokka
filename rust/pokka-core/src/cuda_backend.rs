@@ -436,6 +436,11 @@ impl CudaEngine {
                     if let Some(b) = next {
                         self.res.outputs[b.index].audio_done.synchronize()?;
                     }
+                    stats.total_ms = start_wall.elapsed().as_secs_f64() * 1000.0;
+                    if stats.steps > 0 {
+                        stats.decode_ms_per_step = decode_ms / stats.steps as f64;
+                        stats.vocos_ms_per_step = vocos_ms / stats.steps as f64;
+                    }
                     return Ok(stats);
                 }
                 stats.samples += n;

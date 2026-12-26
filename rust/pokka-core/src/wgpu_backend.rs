@@ -1843,7 +1843,7 @@ impl WgpuEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn stream_until_async<F: FnMut(&[f32]) -> bool>(
+    pub async fn stream_until_async<F: FnMut(&[f32]) -> bool>(
         &self,
         model: &PokkaModel,
         token_ids: &[u32],

@@ -1522,3 +1522,187 @@ impl StreamSilenceTrimmer {
         }
     }
 }
+
+/// Trailing silence duration (400 ms at 24 kHz) that stops runaway decoding on
+/// standalone short single-clause utterances when EOS fails to fire.
+pub const SHORT_CHUNK_SILENCE_SAMPLES: usize = 9_600;
+
+/// Returns `true` when a chunk is a short, single-clause utterance (no internal
+/// clause/sentence pause punctuation) where a long post-speech silence indicates
+/// a missed EOS rather than a natural mid-sentence pause.
+pub fn is_short_single_clause(text: &str, token_count: usize) -> bool {
+    if token_count == 0 || token_count > 16 {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 24 {
+        return false;
+    }
+    let body = trimmed.trim_end_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '!' | '?' | '。' | '！' | '？' | '؟' | '।' | '"' | '\'' | '”' | '’' | '»'
+                    | '」' | '』' | ')' | ']' | '}' | '）' | '】'
+            )
+    });
+    if body.is_empty() {
+        return false;
+    }
+    !body.chars().any(|c| {
+        matches!(
+            c,
+            ',' | '，'
+                | '、'
+                | ';'
+                | '；'
+                | ':'
+                | '：'
+                | '—'
+                | '–'
+                | '…'
+                | '.'
+                | '!'
+                | '?'
+                | '。'
+                | '！'
+                | '？'
+                | '؟'
+                | '।'
+                | '\n'
+                | '\r'
+        )
+    })
+}
+
+/// Returns the trailing-silence stop threshold (in 24 kHz samples) for a chunk,
+/// or `None` for multi-clause / longer chunks where natural pauses can exceed 400 ms.
+pub fn short_chunk_silence_samples(text: &str, token_count: usize) -> Option<usize> {
+    is_short_single_clause(text, token_count).then_some(SHORT_CHUNK_SILENCE_SAMPLES)
+}
+
+/// Default per-chunk `max_steps` scaled by post-normalization token count (80 ms/step).
+/// Keeps normal sentences well within headroom while bounding short runaway utterances
+/// that never pause or trigger EOS (instead of running the full 300 steps / 24 s).
+pub fn default_chunk_max_steps(token_count: usize) -> usize {
+    token_count.saturating_mul(4).saturating_add(20).clamp(32, 300)
+}
+
+/// Hop-by-hop silence detector for stopping short-chunk runaway generation as soon
+/// as speech is followed by `max_silence_samples` of contiguous silence.
+pub struct SilenceStopMonitor {
+    max_silence: usize,
+    active_hops: usize,
+    silent_samples: usize,
+    stopped: bool,
+}
+
+impl SilenceStopMonitor {
+    const HOP: usize = 240; // 10 ms at 24 kHz
+    const THR_SQ: f32 = 0.005 * 0.005;
+    /// Require at least 60 ms of active speech before arming silence-stop so a
+    /// brief onset click/breath never truncates the utterance before the word starts.
+    const MIN_ACTIVE_HOPS: usize = 6;
+
+    pub fn new(max_silence_samples: usize) -> Self {
+        Self {
+            max_silence: max_silence_samples,
+            active_hops: 0,
+            silent_samples: 0,
+            stopped: false,
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Scan `pcm` in 10 ms hops. Returns `None` to keep streaming the full slice, or
+    /// `Some(keep_len)` when the silence threshold was hit at `keep_len` inside `pcm`
+    /// (so any hallucinated restart later in the same batch is discarded).
+    pub fn check(&mut self, pcm: &[f32]) -> Option<usize> {
+        if self.stopped {
+            return Some(0);
+        }
+        if pcm.is_empty() || self.max_silence == 0 {
+            return None;
+        }
+        let n_frames = pcm.len() / Self::HOP;
+        for f in 0..n_frames {
+            let start = f * Self::HOP;
+            let end = start + Self::HOP;
+            let ss: f32 = pcm[start..end].iter().map(|&x| x * x).sum();
+            if ss > Self::THR_SQ * (Self::HOP as f32) {
+                self.active_hops += 1;
+                self.silent_samples = 0;
+            } else if self.active_hops >= Self::MIN_ACTIVE_HOPS {
+                self.silent_samples += Self::HOP;
+                if self.silent_samples >= self.max_silence {
+                    self.stopped = true;
+                    return Some(end);
+                }
+            }
+        }
+        let rem_start = n_frames * Self::HOP;
+        if rem_start < pcm.len() {
+            let sl = &pcm[rem_start..];
+            let ss: f32 = sl.iter().map(|&x| x * x).sum();
+            if ss > Self::THR_SQ * (sl.len() as f32) {
+                self.active_hops += 1;
+                self.silent_samples = 0;
+            } else if self.active_hops >= Self::MIN_ACTIVE_HOPS {
+                self.silent_samples += sl.len();
+                if self.silent_samples >= self.max_silence {
+                    self.stopped = true;
+                    return Some(pcm.len());
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod short_stop_tests {
+    use super::*;
+
+    #[test]
+    fn short_single_clause_classification() {
+        assert!(is_short_single_clause("好。", 4));
+        assert!(is_short_single_clause("是的", 5));
+        assert!(is_short_single_clause("네", 3));
+        assert!(is_short_single_clause("Ja.", 3));
+        assert!(is_short_single_clause("Bonjour.", 7));
+        assert!(is_short_single_clause("お願いします。", 11));
+        assert!(!is_short_single_clause("Wait, what?", 6));
+        assert!(!is_short_single_clause("今天天气真不错，我们去公园散步吧。", 33));
+        assert!(!is_short_single_clause("Dr. Smith.", 8));
+        assert!(!is_short_single_clause("One. Two.", 8));
+        assert!(!is_short_single_clause("Longer single clause sentence", 17));
+    }
+
+    #[test]
+    fn chunk_max_steps_bounds() {
+        assert_eq!(default_chunk_max_steps(3), 32);
+        assert_eq!(default_chunk_max_steps(4), 36);
+        assert_eq!(default_chunk_max_steps(7), 48);
+        assert_eq!(default_chunk_max_steps(15), 80);
+        assert_eq!(default_chunk_max_steps(70), 300);
+        assert_eq!(default_chunk_max_steps(280), 300);
+    }
+
+    #[test]
+    fn silence_monitor_cuts_before_hallucinated_restart_in_same_batch() {
+        let mut mon = SilenceStopMonitor::new(SHORT_CHUNK_SILENCE_SAMPLES);
+        let lead_silence = vec![0.0f32; 4800];
+        let speech = vec![0.08f32; 4800]; // 200 ms (20 active hops)
+        assert_eq!(mon.check(&lead_silence), None);
+        assert_eq!(mon.check(&speech), None);
+        // Single chunk containing 400 ms silence followed immediately by a hallucinated restart
+        let mut mixed = vec![0.0f32; SHORT_CHUNK_SILENCE_SAMPLES];
+        mixed.extend(vec![0.1f32; 4800]);
+        assert_eq!(mon.check(&mixed), Some(SHORT_CHUNK_SILENCE_SAMPLES));
+        assert!(mon.is_stopped());
+        assert_eq!(mon.check(&speech), Some(0));
+    }
+}

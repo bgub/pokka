@@ -116,7 +116,9 @@ def test_normalization_unicode_and_code_switching(frontend):
     assert _native.clean_text("🧑‍💻 1️⃣ © ™ 🇫🇷", "hi") == ""
     assert _native.clean_text("foo\u00adbar", "en") == "foobar"
     assert _native.normalize_text("٣٠%", "en") == "thirty percent"
-    assert _native.normalize_text("٣٠%", "ar") == "٣٠%"
+    assert _native.normalize_text("٣٠%", "ar") == "ثلاثون بالمئة"
+    assert _native.normalize_text("३०%", "hi") == "तीस प्रतिशत"
+    assert _native.normalize_text("٣٠%", "el") == "٣٠%"
     assert (
         frontend.encode("ko", "서울 café ①！")
         == frontend.encode_batch("ko", ["서울 café ①！"], allow_overrides=True)[0]
@@ -212,3 +214,46 @@ def test_polish_default_seed_finishes_sentence():
     pcm, info = tts.generate(case["text"], lang="pl")
     assert 4 * tts.SAMPLE_RATE < len(pcm) < 10 * tts.SAMPLE_RATE
     assert info["chunks"][0]["profile"]["steps"] < 300
+
+
+@pytest.mark.skipif(not (RELEASE / "pokka-q8").is_dir(), reason="needs local release bundle")
+def test_short_standalone_replies_stop_cleanly():
+    # bgub/pokka#5: short replies in zh/ja/ko/de/fr must stop cleanly instead of running 3-24s.
+    tts = PokkaTTS.from_pretrained(RELEASE, backend="auto")
+    for lang, voice, text, max_s in [
+        ("zh", "zh", "好。", 1.5),
+        ("zh", "zh", "是的", 1.5),
+        ("zh", "zh", "对！", 1.5),
+        ("zh", "zh", "你好。", 1.5),
+        ("de", "de", "Ja.", 1.5),
+        ("de", "de", "Nein.", 1.5),
+        ("fr", "fr", "Oui.", 1.5),
+        ("fr", "fr", "Bonjour.", 1.5),
+        ("ko", "ko", "네.", 1.5),
+        ("ko", "ko", "네", 3.0),
+        ("en", "en-us-f", "Hi.", 1.2),
+    ]:
+        pcm, info = tts.generate(text, lang=lang, voice=voice, seed=470)
+        dur = len(pcm) / tts.SAMPLE_RATE
+        assert 0.15 < dur < max_s, f"{lang} {text!r} took {dur:.2f}s (expected < {max_s}s)"
+        streamed = np.concatenate(list(tts.stream(text, lang=lang, voice=voice, seed=470)))
+        assert abs(len(streamed) - len(pcm)) / tts.SAMPLE_RATE < 0.15
+
+    # Long Chinese sentence control must not be cut short.
+    long_zh = "今天天气真不错，我们去公园散步吧。"
+    pcm, _ = tts.generate(long_zh, lang="zh", voice="zh", seed=470)
+    assert 2.5 < len(pcm) / tts.SAMPLE_RATE < 6.0
+
+    try:
+        import pyopenjtalk  # noqa: F401
+    except ImportError:
+        return
+    for text, max_s in [
+        ("はい。", 1.8),
+        ("いいえ。", 1.5),
+        ("お願いします。", 2.0),
+        ("そうですね。", 1.8),
+    ]:
+        pcm, _ = tts.generate(text, lang="ja", voice="ja", seed=470)
+        dur = len(pcm) / tts.SAMPLE_RATE
+        assert 0.15 < dur < max_s, f"ja {text!r} took {dur:.2f}s (expected < {max_s}s)"

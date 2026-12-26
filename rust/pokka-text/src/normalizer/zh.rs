@@ -1,6 +1,9 @@
 //! Mandarin (zh) and Cantonese (yue) text normalizers.
 
-use super::common::{collapse_ws, next_char, prev_char, replace_bounded};
+use super::common::{
+    collapse_ws, next_char, normalize_superscript_powers, normalize_unicode_minus, prev_char,
+    replace_bounded,
+};
 use regex::{Captures, Regex};
 use std::sync::OnceLock;
 
@@ -125,8 +128,7 @@ fn cjk_num_boundary_ok(src: &str, start: usize, end: usize) -> bool {
         let mut chs = src[..start].chars().rev();
         matches!((chs.next(), chs.next()), (Some(sp), Some(lat)) if sp.is_whitespace() && lat.is_ascii_alphabetic())
     };
-    let bad_next_char =
-        next_char(src, end).is_some_and(|c| c.is_ascii_alphanumeric() || c == '.');
+    let bad_next_char = next_char(src, end).is_some_and(|c| c.is_ascii_alphanumeric() || c == '.');
     let bad_next_sp_latin = {
         let mut chs = src[end..].chars();
         matches!((chs.next(), chs.next()), (Some(sp), Some(lat)) if sp.is_whitespace() && lat.is_ascii_alphabetic())
@@ -165,7 +167,7 @@ fn cjk_res() -> &'static CjkRes {
             r"(HK\$|US\$|¥|￥|\$)(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)",
         )
         .unwrap(),
-        unit: Regex::new(r"(-?\d+(?:\.\d+)?)\s*(km/h|km|kg|mg|ml|cm|mm)").unwrap(),
+        unit: Regex::new(r"(-?\d+(?:\.\d+)?)\s*(km/h|km²|cm²|cm³|m²|m³|km|kg|mg|ml|cm|mm)").unwrap(),
         pct_range: Regex::new(r"(-?\d+(?:\.\d+)?)\s*%\s*[-–—~]\s*(-?\d+(?:\.\d+)?)\s*%").unwrap(),
         pct: Regex::new(r"(-?\d+(?:\.\d+)?)\s*%").unwrap(),
         frac: Regex::new(r"(\d+)/(\d+)").unwrap(),
@@ -191,10 +193,29 @@ fn normalize_cjk_chinese(text: &str, is_yue: bool) -> String {
             .collect()
     };
 
+    // 0. Unicode minus, superscript powers (e.g. `10⁻¹²` -> `十的负十二次方`), and `×` multiplication
+    let s = normalize_unicode_minus(text);
+    let s = normalize_superscript_powers(&s, |base, neg, exp| {
+        let b = cjk_decimal(base, is_yue);
+        let e = cjk_int_to_words(exp, is_yue);
+        if neg {
+            format!("{b}的{neg_ch}{e}次方")
+        } else {
+            format!("{b}的{e}次方")
+        }
+    });
+    static RE_TIMES: OnceLock<Regex> = OnceLock::new();
+    let re_times = RE_TIMES.get_or_init(|| Regex::new(r"(-?\d+(?:\.\d+)?)\s*×\s*").unwrap());
+    let s = re_times
+        .replace_all(&s, |c: &Captures| {
+            format!("{}乘以", cjk_decimal(&c[1], is_yue))
+        })
+        .into_owned();
+
     // 1. Year ranges & ISO dates & 4-digit years
     let s = re
         .yr_range
-        .replace_all(text, |c: &Captures| {
+        .replace_all(&s, |c: &Captures| {
             format!("{}到{}年", digits_str(&c[1]), digits_str(&c[2]))
         })
         .into_owned();
@@ -202,7 +223,8 @@ fn normalize_cjk_chinese(text: &str, is_yue: bool) -> String {
         &re.iso_date,
         &s,
         |src, start, end| {
-            !prev_char(src, start).is_some_and(|c| c.is_ascii_alphanumeric() || c == '/' || c == '-')
+            !prev_char(src, start)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '/' || c == '-')
                 && !next_char(src, end)
                     .is_some_and(|c| c.is_ascii_alphanumeric() || c == '/' || c == '-')
         },
@@ -348,6 +370,11 @@ fn normalize_cjk_chinese(text: &str, is_yue: bool) -> String {
                         "公里每小时"
                     }
                 }
+                "km²" => "平方公里",
+                "cm²" => "平方厘米",
+                "cm³" => "立方厘米",
+                "m²" => "平方米",
+                "m³" => "立方米",
                 "km" => "公里",
                 "kg" => "公斤",
                 "mg" => "毫克",
@@ -356,7 +383,12 @@ fn normalize_cjk_chinese(text: &str, is_yue: bool) -> String {
                 "mm" => "毫米",
                 other => other,
             };
-            format!("{}{u}", cjk_decimal(&c[1], is_yue))
+            let num_w = if &c[1] == "2" {
+                two_ch.to_string()
+            } else {
+                cjk_decimal(&c[1], is_yue)
+            };
+            format!("{num_w}{u}")
         },
     );
 
@@ -388,7 +420,8 @@ fn normalize_cjk_chinese(text: &str, is_yue: bool) -> String {
         &re.frac,
         &s,
         |src, start, end| {
-            !prev_char(src, start).is_some_and(|c| c.is_ascii_alphanumeric() || c == '/' || c == '.')
+            !prev_char(src, start)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '/' || c == '.')
                 && !next_char(src, end)
                     .is_some_and(|c| c.is_ascii_alphanumeric() || c == '/' || c == '.')
         },
@@ -431,24 +464,19 @@ fn normalize_cjk_chinese(text: &str, is_yue: bool) -> String {
     );
 
     // 10. Remaining numbers (including comma-grouped integers like 1,200)
-    let s = replace_bounded(
-        &re.num,
-        &s,
-        cjk_num_boundary_ok,
-        |c| {
-            let raw = &c[1];
-            let body = raw.trim_start_matches('-');
-            if !raw.contains('.')
-                && !raw.contains(',')
-                && ((body.starts_with('0') && body.len() >= 2) || body.len() > 9)
-            {
-                let pref = if raw.starts_with('-') { neg_ch } else { "" };
-                format!("{pref}{}", digits_str(body))
-            } else {
-                cjk_decimal(raw, is_yue)
-            }
-        },
-    );
+    let s = replace_bounded(&re.num, &s, cjk_num_boundary_ok, |c| {
+        let raw = &c[1];
+        let body = raw.trim_start_matches('-');
+        if !raw.contains('.')
+            && !raw.contains(',')
+            && ((body.starts_with('0') && body.len() >= 2) || body.len() > 9)
+        {
+            let pref = if raw.starts_with('-') { neg_ch } else { "" };
+            format!("{pref}{}", digits_str(body))
+        } else {
+            cjk_decimal(raw, is_yue)
+        }
+    });
 
     // 11. Cantonese colloquial HK shorthand: 多d / 快d / 呢d -> 多啲 / 快啲 / 呢啲
     let s = if is_yue {

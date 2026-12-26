@@ -3,12 +3,16 @@
 import argparse
 import json
 import platform
-import resource
 import subprocess
 import sys
 from pathlib import Path
 from statistics import median
 from time import perf_counter
+
+try:
+    import resource
+except ImportError:
+    resource = None
 
 import numpy as np
 
@@ -30,6 +34,8 @@ def device_name():
 
 
 def peak_rss_mib():
+    if resource is None:
+        return None
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return rss / (2**20 if sys.platform == "darwin" else 1024)
 
@@ -41,9 +47,9 @@ def load_cases(path, variant):
     return cases
 
 
-def stream(tts, case):
+def stream(tts, case, seed=0):
     start = perf_counter()
-    chunks = tts.stream(case["text"], lang=case["lang"], variety=case["variety"])
+    chunks = tts.stream(case["text"], lang=case["lang"], variety=case["variety"], seed=seed)
     head = next(chunks)
     ttfa = perf_counter() - start
     pcm = np.concatenate([head, *chunks])
@@ -59,8 +65,8 @@ def run_worker(args):
     tts = PokkaTTS.from_pretrained(args.model, variant=args.variant, backend=args.backend)
     rows = []
     for case in load_cases(args.fixtures, args.variant):
-        stream(tts, case)
-        timings = [stream(tts, case) for _ in range(args.runs)]
+        stream(tts, case, seed=args.seed)
+        timings = [stream(tts, case, seed=args.seed) for _ in range(args.runs)]
         rows.append(
             {
                 "language": case["lang"],
@@ -103,6 +109,8 @@ def worker_command(args, variant, backend):
         backend,
         "--runs",
         str(args.runs),
+        "--seed",
+        str(args.seed),
         "--fixtures",
         str(args.fixtures),
         "--output",
@@ -180,12 +188,17 @@ def plot(summary, output):
         raise SystemExit('plotting requires matplotlib; pip install "pokka-tts[eval]"') from exc
 
 
+def default_backends():
+    return ["metal", "cpu", "wgpu"] if sys.platform == "darwin" else ["cuda", "cpu", "wgpu"]
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="bgub/pokka")
     parser.add_argument("--variants", nargs="+", choices=VARIANTS, default=list(VARIANTS))
-    parser.add_argument("--backends", nargs="+", choices=BACKENDS, default=["metal", "cpu", "wgpu"])
+    parser.add_argument("--backends", nargs="+", choices=BACKENDS, default=default_backends())
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--fixtures", type=Path, default=ROOT / "tests/fixtures/frontend_v5.json")
     parser.add_argument("--output", type=Path, default=Path("outputs/eval-speed"))
     parser.add_argument("--worker", action="store_true")
@@ -210,10 +223,11 @@ def main():
     if not args.no_plot:
         plot(summary, args.output)
     for row in summary["results"]:
+        rss = "n/a" if row["peak_rss_mib"] is None else f"{row['peak_rss_mib']:.0f} MiB"
         print(
             f"{row['variant']:5} {row['backend']:5} "
             f"{row['median_ttfa_ms']:.1f} ms  {row['median_speed_xrt']:.1f}x  "
-            f"{row['peak_rss_mib']:.0f} MiB",
+            f"{rss}",
             flush=True,
         )
 

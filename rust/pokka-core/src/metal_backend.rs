@@ -341,6 +341,11 @@ impl MetalEngine {
                         if let Some(b) = next {
                             wait(&b.audio)?;
                         }
+                        stats.total_ms = start.elapsed().as_secs_f64() * 1000.;
+                        if stats.steps > 0 {
+                            stats.decode_ms_per_step = decode_ms / stats.steps as f64;
+                            stats.vocos_ms_per_step = vocos_ms / stats.steps as f64;
+                        }
                         return Ok(stats);
                     }
                     stats.samples += n;

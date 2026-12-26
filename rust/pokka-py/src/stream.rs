@@ -1,5 +1,5 @@
 use numpy::PyArray1;
-use pokka_core::{GenParams, GenStats};
+use pokka_core::{GenParams, GenStats, SilenceStopMonitor};
 use pyo3::types::PyDict;
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
 use std::sync::{
@@ -25,12 +25,22 @@ impl AudioStream {
         tokens: Vec<u32>,
         voice: Vec<f32>,
         params: GenParams,
+        max_silence_samples: Option<usize>,
     ) -> Self {
         // Bounded backpressure. Dropping the iterator disconnects the receiver,
         // waking the producer even if it is blocked in send().
         let (tx, rx) = sync_channel(1);
         let worker = std::thread::spawn(move || {
+            let mut monitor = max_silence_samples.map(SilenceStopMonitor::new);
             let stats = model.stream(&tokens, &voice, &params, |pcm| {
+                if let Some(mon) = &mut monitor {
+                    if let Some(keep) = mon.check(pcm) {
+                        if keep > 0 {
+                            let _ = tx.send(Event::Audio(pcm[..keep].to_vec()));
+                        }
+                        return false;
+                    }
+                }
                 tx.send(Event::Audio(pcm.to_vec())).is_ok()
             });
             let _ = tx.send(Event::Done(stats));

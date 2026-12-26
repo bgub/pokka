@@ -123,6 +123,43 @@ pub(crate) fn strip_dot_space_seps(s: &str) -> String {
         .collect()
 }
 
+/// Spell ASCII digits in `s` using `digits[0..10]`, joined by `sep`.
+pub(crate) fn digits_to_words(s: &str, digits: &[&str], sep: &str) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    for b in s.bytes().filter(u8::is_ascii_digit) {
+        if !first {
+            out.push_str(sep);
+        }
+        out.push_str(digits[(b - b'0') as usize]);
+        first = false;
+    }
+    out
+}
+
+/// Split a European-formatted number into `(is_negative, clean_int_digits, optional_frac_digits)`.
+/// Recognizes `,` as decimal separator and 3-digit `.` groups (`1.250`, `1.250.000`) as thousands
+/// unless leading `0` (e.g. `0.250` stays decimal).
+pub(crate) fn split_euro_num(raw: &str) -> (bool, String, Option<String>) {
+    let neg = raw.starts_with('-');
+    let body = raw.trim_start_matches(['+', '-']);
+    if let Some((ip, fp)) = body.split_once(',') {
+        return (neg, strip_dot_space_seps(ip), Some(fp.to_string()));
+    }
+    if let Some((ip, fp)) = body.split_once('.') {
+        let is_thousands = fp.len() == 3
+            && fp.bytes().all(|b| b.is_ascii_digit())
+            && !ip.is_empty()
+            && ip.len() <= 3
+            && ip != "0";
+        if is_thousands || body.matches('.').count() >= 2 {
+            return (neg, strip_dot_space_seps(body), None);
+        }
+        return (neg, strip_dot_space_seps(ip), Some(fp.to_string()));
+    }
+    (neg, strip_dot_space_seps(body), None)
+}
+
 // ============================================================================
 // Language configuration for shared hard-text passes
 // ============================================================================
@@ -148,11 +185,59 @@ pub(crate) struct HardTextLang {
 
 impl HardTextLang {
     pub fn digit_words(&self, s: &str) -> String {
-        s.bytes()
-            .filter(u8::is_ascii_digit)
-            .map(|b| self.digits[(b - b'0') as usize])
-            .collect::<Vec<_>>()
-            .join(" ")
+        digits_to_words(s, &self.digits, " ")
+    }
+
+    /// Replace numbered-reference patterns (`n° 5`, `n.º 773102`, `Nr. 3B`) whose capture 1
+    /// is the alphanumeric reference body.
+    pub fn replace_numbered_refs(&self, re: &Regex, text: &str) -> String {
+        re.replace_all(text, |c: &Captures| {
+            let body = &c[1];
+            if body.bytes().all(|b| b.is_ascii_digit()) {
+                if body.len() >= 5 || (body.len() >= 2 && body.starts_with('0')) {
+                    format!("{} {}", self.number_word, self.digit_words(body))
+                } else {
+                    format!(
+                        "{} {}",
+                        self.number_word,
+                        (self.int_to_words)(body.parse().unwrap_or(0))
+                    )
+                }
+            } else {
+                let spoken = body
+                    .split('-')
+                    .map(|seg| self.speak_code_segment(seg))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{} {spoken}", self.number_word)
+            }
+        })
+        .into_owned()
+    }
+
+    /// Replace gate/platform/room code patterns (`Gate B14`, `Gleis 3B`) with captures:
+    /// `(1: label, 2: letter, 3: digits)` or `(1: label, 4: digits, 5: letter)`.
+    pub fn replace_gate_codes(&self, re: &Regex, text: &str) -> String {
+        re.replace_all(text, |c: &Captures| {
+            if let (Some(let_), Some(dig)) = (c.get(2), c.get(3)) {
+                format!(
+                    "{} {} {}",
+                    &c[1],
+                    self.letter_name(let_.as_str().chars().next().unwrap()),
+                    (self.int_to_words)(dig.as_str().parse().unwrap_or(0))
+                )
+            } else {
+                let dig = c.get(4).unwrap().as_str();
+                let let_ = c.get(5).unwrap().as_str();
+                format!(
+                    "{} {} {}",
+                    &c[1],
+                    (self.int_to_words)(dig.parse().unwrap_or(0)),
+                    self.letter_name(let_.chars().next().unwrap())
+                )
+            }
+        })
+        .into_owned()
     }
 
     pub fn letter_name(&self, ch: char) -> String {
@@ -648,10 +733,14 @@ pub(crate) fn normalize_web_files_versions(text: &str, cfg: &HardTextLang) -> St
         &r.re_version_3plus,
         &s,
         |src, start, end| {
-            if prev_char(src, start).is_some_and(|c| c == '/' || c == '.' || c.is_ascii_alphanumeric()) {
+            if prev_char(src, start)
+                .is_some_and(|c| c == '/' || c == '.' || c.is_ascii_alphanumeric())
+            {
                 return false;
             }
-            if next_char(src, end).is_some_and(|c| c.is_ascii_alphanumeric()) || next_is_dot_alnum(src, end) {
+            if next_char(src, end).is_some_and(|c| c.is_ascii_alphanumeric())
+                || next_is_dot_alnum(src, end)
+            {
                 return false;
             }
             let matched = &src[start..end];
@@ -663,7 +752,10 @@ pub(crate) fn normalize_web_files_versions(text: &str, cfg: &HardTextLang) -> St
                         parts[1].parse::<u32>(),
                         parts[2].parse::<u32>(),
                     ) {
-                        if (1..=31).contains(&d) && (1..=12).contains(&m) && (1900..=2099).contains(&y) {
+                        if (1..=31).contains(&d)
+                            && (1..=12).contains(&m)
+                            && (1900..=2099).contains(&y)
+                        {
                             return false;
                         }
                     }
@@ -697,11 +789,12 @@ pub(crate) fn normalize_web_files_versions(text: &str, cfg: &HardTextLang) -> St
         },
         |c| {
             let label = &c[1];
-            let spoken_label = if label.eq_ignore_ascii_case("v") || label.eq_ignore_ascii_case("v.") {
-                cfg.letter_name('V')
-            } else {
-                label.to_string()
-            };
+            let spoken_label =
+                if label.eq_ignore_ascii_case("v") || label.eq_ignore_ascii_case("v.") {
+                    cfg.letter_name('V')
+                } else {
+                    label.to_string()
+                };
             let ver = format!("{}.{}", &c[2], &c[3]);
             format!("{spoken_label} {}", speak_version_parts(&ver, cfg))
         },
@@ -722,8 +815,10 @@ pub(crate) fn normalize_numeric_dates(
         &r.re_iso_date,
         text,
         |src, start, end| {
-            !prev_char(src, start).is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '/')
-                && !next_char(src, end).is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '/')
+            !prev_char(src, start)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '/')
+                && !next_char(src, end)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '/')
         },
         |c| {
             let y: i128 = c[1].parse().unwrap_or(2000);
@@ -938,7 +1033,8 @@ pub(crate) fn normalize_codes_and_phones(text: &str, cfg: &HardTextLang) -> Stri
             }
             let m = &src[start..end];
             // Must contain at least one uppercase letter AND at least one digit
-            if !m.bytes().any(|b| b.is_ascii_digit()) || !m.bytes().any(|b| b.is_ascii_uppercase()) {
+            if !m.bytes().any(|b| b.is_ascii_digit()) || !m.bytes().any(|b| b.is_ascii_uppercase())
+            {
                 return false;
             }
             // Skip well-known pronounceable hyphenated names like `COVID-19`
@@ -1018,8 +1114,10 @@ pub(crate) fn normalize_codes_and_phones(text: &str, cfg: &HardTextLang) -> Stri
         &r.re_grouped_id,
         &s,
         |src, start, end| {
-            if prev_char(src, start).is_some_and(|c| c.is_alphanumeric() || matches!(c, '+' | '$' | '€' | '£'))
-                || next_char(src, end).is_some_and(|c| c.is_alphanumeric() || matches!(c, ',' | '.'))
+            if prev_char(src, start)
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '+' | '$' | '€' | '£'))
+                || next_char(src, end)
+                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, ',' | '.'))
             {
                 return false;
             }
@@ -1049,7 +1147,8 @@ pub(crate) fn normalize_codes_and_phones(text: &str, cfg: &HardTextLang) -> Stri
         &s,
         |src, start, end| {
             if prev_char(src, start).is_some_and(|c| c.is_alphanumeric())
-                || next_char(src, end).is_some_and(|c| c.is_alphanumeric() || matches!(c, ',' | '.'))
+                || next_char(src, end)
+                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, ',' | '.'))
             {
                 return false;
             }
@@ -1087,14 +1186,15 @@ pub(crate) fn normalize_codes_and_phones(text: &str, cfg: &HardTextLang) -> Stri
         |src, start, end| {
             if prev_char(src, start).is_some_and(|c| {
                 c.is_alphanumeric() || matches!(c, ':' | '.' | ',' | '/' | '+' | '-')
-            }) || next_char(src, end).is_some_and(|c| {
-                c.is_alphanumeric() || matches!(c, ':' | '.' | ',' | '/' | '%')
-            }) {
+            }) || next_char(src, end)
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, ':' | '.' | ',' | '/' | '%'))
+            {
                 return false;
             }
             if end - start == 3 {
                 let before = src[..start].trim_end_matches([' ', '\u{00A0}', '\u{202F}']);
-                if before.len() < start && before.as_bytes().last().is_some_and(u8::is_ascii_digit) {
+                if before.len() < start && before.as_bytes().last().is_some_and(u8::is_ascii_digit)
+                {
                     return false;
                 }
             }
@@ -1241,21 +1341,24 @@ pub(crate) fn normalize_fractions_and_math(
         .replace('⅔', w.two_thirds)
         .replace('≥', &format!(" {} ", w.gte))
         .replace('≤', &format!(" {} ", w.lte));
-    let s = r
-        .pm
-        .replace_all(&s, |c: &Captures| format!("{} {}", w.plus_minus, &c[1]))
-        .into_owned();
+    let s =
+        r.pm.replace_all(&s, |c: &Captures| format!("{} {}", w.plus_minus, &c[1]))
+            .into_owned();
     let s = r
         .plus
         .replace_all(&s, |c: &Captures| format!("{} {} {}", &c[1], w.plus, &c[2]))
         .into_owned();
     let s = r
         .minus
-        .replace_all(&s, |c: &Captures| format!("{} {} {}", &c[1], w.minus, &c[2]))
+        .replace_all(&s, |c: &Captures| {
+            format!("{} {} {}", &c[1], w.minus, &c[2])
+        })
         .into_owned();
     let s = r
         .times
-        .replace_all(&s, |c: &Captures| format!("{} {} {}", &c[1], w.times, &c[2]))
+        .replace_all(&s, |c: &Captures| {
+            format!("{} {} {}", &c[1], w.times, &c[2])
+        })
         .into_owned();
     let s = r
         .num_x
@@ -1265,13 +1368,12 @@ pub(crate) fn normalize_fractions_and_math(
         .x_num
         .replace_all(&s, |c: &Captures| format!("{} {}", w.times, &c[1]))
         .into_owned();
-    let s = r
-        .dim_x
-        .replace_all(&s, format!(" {} ", w.by))
-        .into_owned();
+    let s = r.dim_x.replace_all(&s, format!(" {} ", w.by)).into_owned();
     let s = r
         .eq_num
-        .replace_all(&s, |c: &Captures| format!("{} {} {}", &c[1], w.equals, &c[2]))
+        .replace_all(&s, |c: &Captures| {
+            format!("{} {} {}", &c[1], w.equals, &c[2])
+        })
         .into_owned();
     r.eq_word
         .replace_all(&s, format!(" {} ", w.equals))
@@ -1309,6 +1411,80 @@ pub(crate) fn normalize_short_model_codes(text: &str, cfg: &HardTextLang) -> Str
             let letters = cfg.spell_letters(&c[1]);
             let num = (cfg.int_to_words)(c[2].parse().unwrap_or(0));
             format!("{letters} {num}")
+        },
+    )
+}
+
+/// Decode a Unicode superscript integer such as `⁻¹²`, `⁶`, `⁺³`, `²`.
+/// Returns `(is_negative, abs_value)`.
+pub(crate) fn decode_superscript_int(sup: &str) -> Option<(bool, i128)> {
+    let mut chars = sup.chars().peekable();
+    let neg = match chars.peek().copied() {
+        Some('\u{207B}') => {
+            chars.next();
+            true
+        }
+        Some('\u{207A}') => {
+            chars.next();
+            false
+        }
+        _ => false,
+    };
+    let mut val: i128 = 0;
+    let mut saw_digit = false;
+    for ch in chars {
+        let d: i128 = match ch {
+            '\u{2070}' => 0,
+            '\u{00B9}' => 1,
+            '\u{00B2}' => 2,
+            '\u{00B3}' => 3,
+            '\u{2074}' => 4,
+            '\u{2075}' => 5,
+            '\u{2076}' => 6,
+            '\u{2077}' => 7,
+            '\u{2078}' => 8,
+            '\u{2079}' => 9,
+            _ => return None,
+        };
+        saw_digit = true;
+        val = val.checked_mul(10)?.checked_add(d)?;
+    }
+    saw_digit.then_some((neg, val))
+}
+
+/// Expand numeric Unicode superscript powers (`10⁻¹²`, `10⁶`, `2³`, `10⁻³`) using a
+/// language-specific formatter `fmt_pow(base_str, is_neg, abs_exp)`.
+pub(crate) fn normalize_superscript_powers<F>(text: &str, mut fmt_pow: F) -> String
+where
+    F: FnMut(&str, bool, i128) -> String,
+{
+    if !text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{2070}' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}' | '\u{2074}'..='\u{207B}'
+        )
+    }) {
+        return text.to_string();
+    }
+    static RE_SUP: OnceLock<Regex> = OnceLock::new();
+    let re = RE_SUP.get_or_init(|| {
+        Regex::new(
+            r"(-?\d+(?:[.,]\d+)?)([\u{207A}\u{207B}]?[\u{2070}\u{00B9}\u{00B2}\u{00B3}\u{2074}-\u{2079}]+)",
+        )
+        .unwrap()
+    });
+    replace_bounded(
+        re,
+        text,
+        |src, start, _end| {
+            !prev_char(src, start).is_some_and(|c| c.is_ascii_alphanumeric() || c == '.')
+        },
+        |c| {
+            if let Some((neg, exp)) = decode_superscript_int(&c[2]) {
+                fmt_pow(&c[1], neg, exp)
+            } else {
+                c[0].to_string()
+            }
         },
     )
 }

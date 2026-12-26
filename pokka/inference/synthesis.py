@@ -9,7 +9,13 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
-from pokka._native import Trimmer, fade, split_text_for_tts
+from pokka._native import (
+    Trimmer,
+    default_chunk_max_steps,
+    fade,
+    short_chunk_silence_samples,
+    split_text_for_tts,
+)
 from pokka._native import trim_chunk_silence as _trim_chunk_silence
 from pokka.frontend import PokkaV5Frontend
 from pokka.inference.voices import VoicePresets
@@ -120,9 +126,18 @@ class TextSynthesis(VoicePresets):
             started = time.perf_counter()
             total_samples = 0
 
+            chunk_kwargs = dict(stream_kwargs)
+            chunk_kwargs.setdefault("max_steps", default_chunk_max_steps(len(chunk.tokens)))
+            if "max_silence_samples" not in chunk_kwargs:
+                chunk_kwargs["max_silence_samples"] = (
+                    short_chunk_silence_samples(chunk.text, len(chunk.tokens))
+                    if trim_silence
+                    else None
+                )
+
             trimmer = Trimmer(fade_samples) if trim_silence else None
             for pcm, _logit in self.stream_audio(
-                chunk.tokens, voice_latents, seed=seed + index, profile_out=profile, **stream_kwargs
+                chunk.tokens, voice_latents, seed=seed + index, profile_out=profile, **chunk_kwargs
             ):
                 pcm = np.ascontiguousarray(pcm, dtype=np.float32)
                 if trimmer is not None:
@@ -186,11 +201,19 @@ class TextSynthesis(VoicePresets):
 
         for index, chunk in enumerate(plan):
             started = time.perf_counter()
+            chunk_kwargs = dict(stream_kwargs)
+            chunk_kwargs.setdefault("max_steps", default_chunk_max_steps(len(chunk.tokens)))
+            if "max_silence_samples" not in chunk_kwargs:
+                chunk_kwargs["max_silence_samples"] = (
+                    short_chunk_silence_samples(chunk.text, len(chunk.tokens))
+                    if trim_silence
+                    else None
+                )
             pcm, info = self.generate(
                 chunk.tokens,
                 voice_latents,
                 seed=seed + index,
-                **stream_kwargs,
+                **chunk_kwargs,
             )
             if len(pcm):
                 if trim_silence:

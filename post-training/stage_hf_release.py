@@ -57,6 +57,7 @@ PUBLIC_DOCS = (
 
 HF_FRONTMATTER = """---
 license: apache-2.0
+library_name: pokka
 pipeline_tag: text-to-speech
 language:
   - en

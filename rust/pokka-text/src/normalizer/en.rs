@@ -1,11 +1,11 @@
 //! English (US/GB/AU) text normalizer.
 
 use super::common::{
-    collapse_ws, is_ascii_alnum_or_slash, next_char, normalize_codes_and_phones,
+    collapse_ws, digits_to_words, is_ascii_alnum_or_slash, next_char, normalize_codes_and_phones,
     normalize_fractions_and_math, normalize_numeric_dates, normalize_numeric_ranges,
-    normalize_short_model_codes, normalize_unicode_minus, normalize_web_files_versions,
-    normalize_zero_padded_hyphen_codes, prev_char, replace_bounded, spell_out, HardTextLang,
-    MathFracWords,
+    normalize_short_model_codes, normalize_superscript_powers, normalize_unicode_minus,
+    normalize_web_files_versions, normalize_zero_padded_hyphen_codes, prev_char, replace_bounded,
+    spell_out, HardTextLang, MathFracWords,
 };
 use regex::{Captures, Regex};
 use std::collections::{HashMap, HashSet};
@@ -192,11 +192,7 @@ pub fn en_year_to_words(year: i128) -> String {
 }
 
 pub fn en_digits_to_words(s: &str) -> String {
-    s.bytes()
-        .filter(u8::is_ascii_digit)
-        .map(|b| EN_ONES[(b - b'0') as usize])
-        .collect::<Vec<_>>()
-        .join(" ")
+    digits_to_words(s, EN_ONES, " ")
 }
 
 fn en_int_default(n: i128) -> String {
@@ -610,8 +606,12 @@ fn expand_en_day(abbr: &str) -> &'static str {
 
 fn en_full_month_prefix(s: &str) -> bool {
     EN_MONTHS[1..].iter().any(|m| {
-        s.strip_prefix(m)
-            .is_some_and(|rest| !rest.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()))
+        s.strip_prefix(m).is_some_and(|rest| {
+            !rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+        })
     })
 }
 
@@ -626,12 +626,7 @@ fn followed_by_day_or_year(rest: &str) -> bool {
     }
     let num_str = &trimmed[..digits_len];
     let after = &trimmed[digits_len..];
-    if after.starts_with('.')
-        && after
-            .as_bytes()
-            .get(1)
-            .is_some_and(|b| b.is_ascii_digit())
-    {
+    if after.starts_with('.') && after.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit()) {
         return false;
     }
     if after.starts_with(['%', ':', '/']) {
@@ -652,7 +647,10 @@ fn followed_by_day_or_year(rest: &str) -> bool {
     }
     if digits_len == 4 {
         let boundary = after.is_empty() || !after.as_bytes()[0].is_ascii_alphanumeric();
-        return boundary && num_str.parse::<u32>().is_ok_and(|y| (1500..=2099).contains(&y));
+        return boundary
+            && num_str
+                .parse::<u32>()
+                .is_ok_and(|y| (1500..=2099).contains(&y));
     }
     false
 }
@@ -736,7 +734,10 @@ fn followed_by_at_time(rest: &str) -> bool {
     if trimmed.len() == rest.len() {
         return false;
     }
-    let Some(after_at) = trimmed.strip_prefix("at").or_else(|| trimmed.strip_prefix("At")) else {
+    let Some(after_at) = trimmed
+        .strip_prefix("at")
+        .or_else(|| trimmed.strip_prefix("At"))
+    else {
         return false;
     };
     let after_sp = after_at.trim_start();
@@ -751,8 +752,8 @@ fn followed_by_at_time(rest: &str) -> bool {
         return true;
     }
     const TIME_WORDS: &[&str] = &[
-        "noon", "midnight", "one", "two", "three", "four", "five", "six", "seven", "eight",
-        "nine", "ten", "eleven", "twelve",
+        "noon", "midnight", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "ten", "eleven", "twelve",
     ];
     let w_len = after_sp
         .bytes()
@@ -778,7 +779,11 @@ fn expand_en_calendar_abbrevs(input: &str, t: &EnTables) -> String {
             } else {
                 ""
             };
-            format!("{} through {}{dot}", expand_en_day(&c[1]), expand_en_day(&c[2]))
+            format!(
+                "{} through {}{dot}",
+                expand_en_day(&c[1]),
+                expand_en_day(&c[2])
+            )
         },
     );
     let s = replace_bounded(
@@ -908,12 +913,7 @@ fn expand_en_calendar_abbrevs(input: &str, t: &EnTables) -> String {
             {
                 return false;
             }
-            if rest.starts_with('.')
-                && rest
-                    .as_bytes()
-                    .get(1)
-                    .is_some_and(|b| b.is_ascii_digit())
-            {
+            if rest.starts_with('.') && rest.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit()) {
                 return false;
             }
             true
@@ -957,6 +957,20 @@ where
     let s = normalize_codes_and_phones(&s, cfg);
     let s = normalize_zero_padded_hyphen_codes(&s, cfg);
 
+    // 1.5. Unicode superscript powers (`10⁻¹²`, `10⁶`, `2²`, `2³`)
+    let s = normalize_superscript_powers(&s, |base, neg, exp| {
+        let b = en_decimal_to_words(base, neg_word);
+        if neg {
+            format!("{b} to the {neg_word} {}", en_int_to_words(exp, neg_word))
+        } else if exp == 2 {
+            format!("{b} squared")
+        } else if exp == 3 {
+            format!("{b} cubed")
+        } else {
+            format!("{b} to the power of {}", en_int_to_words(exp, neg_word))
+        }
+    });
+
     // 2. Durations (2h 15), Time ranges (14:00-16:00), Times (HH:MM [am/pm] and H AM/PM)
     let s = t
         .re_duration_hm
@@ -974,7 +988,9 @@ where
         .into_owned();
     let s = t
         .re_time_range
-        .replace_all(&s, |c: &Captures| format!("{}:{} to {}:{}", &c[1], &c[2], &c[3], &c[4]))
+        .replace_all(&s, |c: &Captures| {
+            format!("{}:{} to {}:{}", &c[1], &c[2], &c[3], &c[4])
+        })
         .into_owned();
     let s = replace_bounded(
         &t.re_time,

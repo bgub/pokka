@@ -1,11 +1,11 @@
 //! Portuguese (pt-BR / pt-PT) text normalizer.
 
 use super::common::{
-    collapse_ws, is_latin_alnum_or_slash, next_char, normalize_codes_and_phones,
+    collapse_ws, digits_to_words, is_latin_alnum_or_slash, next_char, normalize_codes_and_phones,
     normalize_fractions_and_math, normalize_numeric_dates, normalize_numeric_ranges,
-    normalize_short_model_codes, normalize_unicode_minus, normalize_web_files_versions,
-    normalize_zero_padded_hyphen_codes, prev_char, replace_bounded, strip_dot_space_seps,
-    HardTextLang, MathFracWords,
+    normalize_short_model_codes, normalize_superscript_powers, normalize_unicode_minus,
+    normalize_web_files_versions, normalize_zero_padded_hyphen_codes, prev_char, replace_bounded,
+    split_euro_num, HardTextLang, MathFracWords,
 };
 use regex::{Captures, Regex};
 use std::collections::HashMap;
@@ -151,35 +151,11 @@ pub fn pt_int_to_words(n: i128) -> String {
 }
 
 fn pt_digits_to_words(s: &str) -> String {
-    s.bytes()
-        .filter(u8::is_ascii_digit)
-        .map(|b| PT_ONES[(b - b'0') as usize])
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn pt_split_num(raw: &str) -> (bool, String, Option<String>) {
-    let neg = raw.starts_with('-');
-    let body = raw.trim_start_matches(['+', '-']);
-    if let Some((ip, fp)) = body.split_once(',') {
-        return (neg, strip_dot_space_seps(ip), Some(fp.to_string()));
-    }
-    if let Some((ip, fp)) = body.split_once('.') {
-        let is_thousands = fp.len() == 3
-            && fp.bytes().all(|b| b.is_ascii_digit())
-            && !ip.is_empty()
-            && ip.len() <= 3
-            && ip != "0";
-        if is_thousands || body.matches('.').count() >= 2 {
-            return (neg, strip_dot_space_seps(body), None);
-        }
-        return (neg, strip_dot_space_seps(ip), Some(fp.to_string()));
-    }
-    (neg, strip_dot_space_seps(body), None)
+    digits_to_words(s, PT_ONES, " ")
 }
 
 pub fn pt_decimal_to_words(num_s: &str) -> String {
-    let (neg, ip, fp_opt) = pt_split_num(num_s);
+    let (neg, ip, fp_opt) = split_euro_num(num_s);
     let head = if ip.is_empty() {
         "zero".to_string()
     } else {
@@ -203,7 +179,7 @@ pub fn pt_decimal_to_words(num_s: &str) -> String {
 }
 
 fn pt_currency_to_words(num_s: &str, sing: &str, plur: &str, sub_s: &str, sub_p: &str) -> String {
-    let (neg, ip, fp_opt) = pt_split_num(num_s);
+    let (neg, ip, fp_opt) = split_euro_num(num_s);
     let pref = if neg { "menos " } else { "" };
     let n_int: i128 = ip.parse().unwrap_or(0);
     if let Some(fp) = fp_opt {
@@ -277,7 +253,9 @@ fn pt_hard_cfg() -> &'static HardTextLang {
         ],
         letters: Some(PT_LETTERS),
         date_preps: &["em", "dia", "no", "até", "desde", "antes", "depois", "de"],
-        phone_preps: &["ligue", "ligar", "telefone", "tel", "número", "para", "pelo"],
+        phone_preps: &[
+            "ligue", "ligar", "telefone", "tel", "número", "para", "pelo",
+        ],
         int_to_words: pt_int_to_words,
         format_date: pt_format_date,
     })
@@ -424,29 +402,22 @@ pub fn normalize_pt(text: &str) -> String {
     let s = normalize_numeric_dates(&s, cfg, false);
 
     // `nº 7`, `nº 773102`, `nº 3B` before long-ID pass
-    let s = t
-        .re_numero
-        .replace_all(&s, |c: &Captures| {
-            let body = &c[1];
-            if body.bytes().all(|b| b.is_ascii_digit()) {
-                if body.len() >= 5 || (body.len() >= 2 && body.starts_with('0')) {
-                    format!("número {}", pt_digits_to_words(body))
-                } else {
-                    format!("número {}", pt_int_to_words(body.parse().unwrap_or(0)))
-                }
-            } else {
-                let spoken = body
-                    .split('-')
-                    .map(|seg| cfg.speak_code_segment(seg))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("número {spoken}")
-            }
-        })
-        .into_owned();
+    let s = cfg.replace_numbered_refs(&t.re_numero, &s);
 
     let s = normalize_codes_and_phones(&s, cfg);
     let s = normalize_zero_padded_hyphen_codes(&s, cfg);
+    let s = normalize_superscript_powers(&s, |base, neg, exp| {
+        let b = pt_decimal_to_words(base);
+        if neg {
+            format!("{b} elevado a menos {}", pt_int_to_words(exp))
+        } else if exp == 2 {
+            format!("{b} ao quadrado")
+        } else if exp == 3 {
+            format!("{b} ao cubo")
+        } else {
+            format!("{b} elevado a {}", pt_int_to_words(exp))
+        }
+    });
 
     // Time ranges, durations, colon times
     let s = t
@@ -617,7 +588,7 @@ pub fn normalize_pt(text: &str) -> String {
             let num_s = &c[1];
             let unit = c.get(2).or_else(|| c.get(3)).unwrap().as_str();
             let &(sing, plur) = t.units_sp.get(unit).unwrap();
-            let (_, ip, fp) = pt_split_num(num_s);
+            let (_, ip, fp) = split_euro_num(num_s);
             let is_one = fp.is_none() && ip == "1";
             format!(
                 "{} {}",
@@ -638,28 +609,7 @@ pub fn normalize_pt(text: &str) -> String {
         .into_owned();
 
     // Gate/seat codes, model codes, 24/7 & abbreviations
-    let s = t
-        .re_gate_code
-        .replace_all(&s, |c: &Captures| {
-            if let (Some(let_), Some(dig)) = (c.get(2), c.get(3)) {
-                format!(
-                    "{} {} {}",
-                    &c[1],
-                    cfg.letter_name(let_.as_str().chars().next().unwrap()),
-                    pt_int_to_words(dig.as_str().parse().unwrap_or(0))
-                )
-            } else {
-                let dig = c.get(4).unwrap().as_str();
-                let let_ = c.get(5).unwrap().as_str();
-                format!(
-                    "{} {} {}",
-                    &c[1],
-                    pt_int_to_words(dig.parse().unwrap_or(0)),
-                    cfg.letter_name(let_.chars().next().unwrap())
-                )
-            }
-        })
-        .into_owned();
+    let s = cfg.replace_gate_codes(&t.re_gate_code, &s);
     let s = normalize_short_model_codes(&s, cfg);
     let s = t
         .re_24_7

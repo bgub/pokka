@@ -144,6 +144,16 @@ impl Trimmer {
     }
 }
 
+#[pyfunction]
+fn short_chunk_silence_samples(text: &str, token_count: usize) -> Option<usize> {
+    pokka_core::short_chunk_silence_samples(text, token_count)
+}
+
+#[pyfunction]
+fn default_chunk_max_steps(token_count: usize) -> usize {
+    pokka_core::default_chunk_max_steps(token_count)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Frontend>()?;
     m.add_class::<Trimmer>()?;
@@ -151,5 +161,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(detect_language, m)?)?;
     m.add_function(wrap_pyfunction!(trim_chunk_silence, m)?)?;
     m.add_function(wrap_pyfunction!(fade, m)?)?;
+    m.add_function(wrap_pyfunction!(short_chunk_silence_samples, m)?)?;
+    m.add_function(wrap_pyfunction!(default_chunk_max_steps, m)?)?;
     Ok(())
 }
