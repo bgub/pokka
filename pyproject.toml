@@ -59,6 +59,9 @@ train = [
 dev = [
     "pytest>=8.0",
 ]
+eval = [
+    "matplotlib>=3.8",
+]
 
 [tool.setuptools.packages.find]
 include = ["pokka*"]
