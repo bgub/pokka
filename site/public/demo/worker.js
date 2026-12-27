@@ -144,7 +144,7 @@ async function handleInit() {
   });
 }
 
-async function handleLoad({ lang = 'en', voice = 'en-us-f' } = {}) {
+async function handleLoad({ lang = 'en', voice = 'en-us-f', backend = 'webgpu' } = {}) {
   if (!wasmReady) {
     await init();
     wasmReady = true;
@@ -154,6 +154,7 @@ async function handleLoad({ lang = 'en', voice = 'en-us-f' } = {}) {
     post('loaded', {
       hasWebGpu: engine.has_webgpu(),
       adapter: engine.has_webgpu() ? 'WebGPU' : 'WASM SIMD128',
+      backend,
       elapsedMs: 0,
       fromCache: true,
     });
@@ -193,7 +194,7 @@ async function handleLoad({ lang = 'en', voice = 'en-us-f' } = {}) {
   let adapter = 'WASM SIMD128 (CPU)';
   let hasWebGpu = false;
   let gpuError = null;
-  if (typeof navigator !== 'undefined' && navigator.gpu) {
+  if (backend === 'webgpu' && typeof navigator !== 'undefined' && navigator.gpu) {
     try {
       post('progress', { pct: 94, stage: 'Compiling WebGPU compute shaders…' });
       adapter = await engine.init_webgpu();
@@ -208,6 +209,7 @@ async function handleLoad({ lang = 'en', voice = 'en-us-f' } = {}) {
   post('loaded', {
     hasWebGpu,
     adapter,
+    backend,
     gpuError,
     elapsedMs: performance.now() - t0,
     fromCache,
@@ -220,6 +222,16 @@ async function handleSpeak(msg) {
 
   post('status', { id, stage: 'Preparing language assets…' });
   await ensureLanguageAssets(lang, voice);
+
+  if (backend === 'webgpu' && !engine.has_webgpu() && typeof navigator !== 'undefined' && navigator.gpu) {
+    try {
+      post('status', { id, stage: 'Compiling WebGPU compute shaders…' });
+      await engine.init_webgpu();
+      post('backend', { hasWebGpu: true });
+    } catch (_) {
+      post('backend', { hasWebGpu: false });
+    }
+  }
 
   const useGpu = backend === 'webgpu' && engine.has_webgpu();
   const t0 = performance.now();

@@ -288,13 +288,22 @@ export function bindSynthesizer(node, signal, getSettings, onCpuFallback) {
           gpuBadge.textContent = "Running on WebGPU";
         } else {
           gpuBadge.textContent = "Running on WASM SIMD128 CPU";
-          onCpuFallback();
+          if (msg.backend !== "cpu") onCpuFallback();
         }
         setStatus("Ready. Press Speak to synthesize.", false);
         if (loadResolve) {
           loadResolve();
           loadResolve = loadReject = null;
         }
+        return;
+      }
+
+      if (msg.type === "backend") {
+        $("loadTitle").textContent = msg.hasWebGpu ? "Ready on WebGPU" : "Ready on WASM SIMD128 (CPU)";
+        $("badgeGpu").textContent = msg.hasWebGpu
+          ? "Running on WebGPU"
+          : "Running on WASM SIMD128 CPU";
+        if (!msg.hasWebGpu) onCpuFallback();
         return;
       }
 
@@ -380,7 +389,7 @@ export function bindSynthesizer(node, signal, getSettings, onCpuFallback) {
     worker.postMessage({ type: "init" });
   }
 
-  function ensureModelLoaded({ lang, voice } = getSettings()) {
+  function ensureModelLoaded({ lang, voice, backend } = getSettings()) {
     if (modelLoaded) return Promise.resolve();
     if (loadingPromise) return loadingPromise;
     $("btnLoad").disabled = true;
@@ -392,6 +401,7 @@ export function bindSynthesizer(node, signal, getSettings, onCpuFallback) {
       type: "load",
       lang,
       voice,
+      backend,
     });
     return loadingPromise;
   }
