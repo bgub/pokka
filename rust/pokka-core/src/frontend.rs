@@ -771,34 +771,49 @@ impl PokkaFrontend {
         Ok(())
     }
 
-    fn has_resolvable_en_heteronym(&self, word: &str, lex: &EnDict) -> bool {
-        let low = word.to_lowercase();
-        let entry = lex
-            .get(word)
-            .or_else(|| (low != word).then(|| lex.get(&low)).flatten());
-        if let Some(e) = entry {
-            return match e {
-                EnEntry::Heteronym(map) => crate::pos_tagger::is_resolvable_heteronym(map),
-                EnEntry::Ipa(_) => false,
+    /// Find `word`'s entry, removing contraction suffixes (`'s`, `'ll`, `'d`, `'ve`) until one
+    /// matches. Returns the entry, the remaining stem, and the suffixes outermost first.
+    ///
+    /// Iterative on purpose: `a'd'd'd…` is a single token, so recursing per suffix let a few
+    /// kilobytes of text overflow the stack.
+    fn en_entry<'l, 'w>(
+        lex: &'l EnDict,
+        word: &'w str,
+    ) -> (Option<EnEntry<'l>>, &'w str, Vec<&'static str>) {
+        let lower = word.to_lowercase();
+        let (mut stem, mut low) = (word, lower.as_str());
+        let mut suffixes = Vec::new();
+        loop {
+            let entry = lex
+                .get(stem)
+                .or_else(|| (low != stem).then(|| lex.get(low)).flatten());
+            if entry.is_some() {
+                return (entry, stem, suffixes);
+            }
+            let Some(suf) = ["'s", "'ll", "'d", "'ve"]
+                .into_iter()
+                .find(|suf| low.ends_with(suf) && stem.len() > suf.len())
+            else {
+                return (None, stem, suffixes);
             };
+            stem = &stem[..stem.len() - suf.len()];
+            low = &low[..low.len() - suf.len()];
+            suffixes.push(suf);
         }
-        if low.ends_with("'s") && word.len() > 2 {
-            return self.has_resolvable_en_heteronym(&word[..word.len() - 2], lex);
-        }
-        for suf in ["'ll", "'d", "'ve"] {
-            if low.ends_with(suf) && word.len() > suf.len() {
-                return self.has_resolvable_en_heteronym(&word[..word.len() - suf.len()], lex);
+    }
+
+    fn has_resolvable_en_heteronym(&self, word: &str, lex: &EnDict) -> bool {
+        match Self::en_entry(lex, word) {
+            (Some(EnEntry::Heteronym(map)), ..) => crate::pos_tagger::is_resolvable_heteronym(map),
+            (Some(EnEntry::Ipa(_)), ..) => false,
+            (None, stem, _) => {
+                stem.contains('-')
+                    && stem.split('-').all(|p| !p.is_empty())
+                    && stem
+                        .split('-')
+                        .any(|p| self.has_resolvable_en_heteronym(p, lex))
             }
         }
-        if word.contains('-') {
-            let parts: Vec<&str> = word.split('-').collect();
-            if parts.iter().all(|p| !p.is_empty()) {
-                return parts
-                    .iter()
-                    .any(|p| self.has_resolvable_en_heteronym(p, lex));
-            }
-        }
-        false
     }
 
     fn lookup_en_word(
@@ -808,51 +823,30 @@ impl PokkaFrontend {
         pos_tag: Option<&str>,
         next_word: Option<&str>,
     ) -> Option<String> {
-        let low = word.to_lowercase();
-        let entry = lex
-            .get(word)
-            .or_else(|| (low != word).then(|| lex.get(&low)).flatten());
-        match entry {
-            Some(EnEntry::Ipa(s)) => return Some(s.to_string()),
+        let (entry, stem, suffixes) = Self::en_entry(lex, word);
+        let mut ipa = match entry {
+            Some(EnEntry::Ipa(s)) => s.to_string(),
             Some(EnEntry::Heteronym(map)) => {
-                let tag = pos_tag?;
-                return crate::pos_tagger::resolve_en_heteronym(word, map, tag, next_word)
-                    .map(|s| s.to_string());
+                let next_word = next_word.filter(|_| suffixes.is_empty());
+                crate::pos_tagger::resolve_en_heteronym(stem, map, pos_tag?, next_word)?.to_string()
             }
-            None => {}
+            // Hyphenated compounds
+            None if stem.contains('-') && stem.split('-').all(|p| !p.is_empty()) => stem
+                .split('-')
+                .map(|p| self.lookup_en_word(p, lex, pos_tag, None))
+                .collect::<Option<Vec<_>>>()?
+                .join(" "),
+            None => return None,
+        };
+        for suf in suffixes.into_iter().rev() {
+            ipa.push_str(match suf {
+                "'s" => en_possessive_suffix(&ipa),
+                "'ll" => "l",
+                "'d" => "d",
+                _ => "v",
+            });
         }
-        // Possessive 's
-        if low.ends_with("'s") && word.len() > 2 {
-            let stem = &word[..word.len() - 2];
-            if let Some(stem_ipa) = self.lookup_en_word(stem, lex, pos_tag, None) {
-                let suf = en_possessive_suffix(&stem_ipa);
-                return Some(format!("{stem_ipa}{suf}"));
-            }
-            return None;
-        }
-        // Contractions 'll, 'd, 've
-        for (suf, phone) in [("'ll", "l"), ("'d", "d"), ("'ve", "v")] {
-            if low.ends_with(suf) && word.len() > suf.len() {
-                let stem = &word[..word.len() - suf.len()];
-                if let Some(stem_ipa) = self.lookup_en_word(stem, lex, pos_tag, None) {
-                    return Some(format!("{stem_ipa}{phone}"));
-                }
-                return None;
-            }
-        }
-        // Hyphenated compounds
-        if word.contains('-') {
-            let parts: Vec<&str> = word.split('-').collect();
-            if parts.iter().all(|p| !p.is_empty()) {
-                let mut sub = Vec::with_capacity(parts.len());
-                for p in parts {
-                    let ipa = self.lookup_en_word(p, lex, pos_tag, None)?;
-                    sub.push(ipa);
-                }
-                return Some(sub.join(" "));
-            }
-        }
-        None
+        Some(ipa)
     }
 
     fn en_ipa_to_ids(&self, ipa: &str) -> Vec<u32> {
@@ -1638,6 +1632,44 @@ impl SilenceStopMonitor {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod en_lookup_tests {
+    use super::*;
+
+    fn lookup(word: &str) -> Option<String> {
+        static FE: OnceLock<PokkaFrontend> = OnceLock::new();
+        let fe = FE.get_or_init(|| {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pokka/frontend");
+            PokkaFrontend::from_bundle_dir(dir).unwrap()
+        });
+        fe.lookup_en_word(word, fe.en_us().unwrap(), None, None)
+    }
+
+    #[test]
+    fn contraction_suffixes_attach_in_order() {
+        let cat = lookup("cat").unwrap();
+        assert_eq!(lookup("cat's"), Some(format!("{cat}s")));
+        assert_eq!(lookup("Cat's'd"), Some(format!("{cat}sd")));
+        assert_eq!(lookup("zqx's"), None);
+    }
+
+    #[test]
+    fn stacked_contractions_do_not_overflow_the_stack() {
+        // 256 KiB of stack, well below the 1 MiB that browsers give WASM.
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                lookup("warm-up");
+                for suffix in ["'s", "'d", "'ll", "'ve"] {
+                    assert_eq!(lookup(&format!("zqx{}", suffix.repeat(4_000))), None);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
 

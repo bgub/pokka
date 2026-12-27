@@ -139,6 +139,10 @@ pub fn encode(tok: &BpeTokenizer, lang: &str, text: &str, phrases: Option<&Phras
     out
 }
 
+/// Open JTalk rejects spans over 16 KiB, which would fail the whole request. Unbroken Japanese this
+/// long is rare, so where it splits barely matters.
+const MAX_SPAN_CHARS: usize = 1_000;
+
 /// The host supplies contextual kana and pitch accents from Open JTalk.
 /// Keep punctuation and code-switched text in the original BPE vocabulary.
 pub fn japanese<E>(
@@ -161,7 +165,11 @@ pub fn japanese<E>(
         if rest.is_empty() {
             break;
         }
-        let end = rest.find(|c| !japanese(c)).unwrap_or(rest.len());
+        let end = rest
+            .char_indices()
+            .enumerate()
+            .find(|&(n, (_, c))| n == MAX_SPAN_CHARS || !japanese(c))
+            .map_or(rest.len(), |(_, (i, _))| i);
         let span = &rest[..end];
         let units = read(span)?;
         let ids: Option<Vec<_>> = units.iter().map(|unit| tok.token_to_id(unit)).collect();
@@ -172,4 +180,25 @@ pub fn japanese<E>(
         rest = &rest[end..];
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_japanese_runs_are_read_in_bounded_spans() {
+        let json = include_str!("../../../pokka/frontend/tokenizer-v5.json");
+        let tok = BpeTokenizer::from_json_str(json).unwrap();
+        let mut spans = Vec::new();
+        let text = format!("{}。日本", "ア".repeat(2_500));
+        japanese(&tok, &text, |span| {
+            spans.push(span.to_string());
+            Ok::<_, std::convert::Infallible>(Vec::new())
+        })
+        .unwrap();
+        let lens: Vec<_> = spans.iter().map(|s| s.chars().count()).collect();
+        assert_eq!(lens, [1_000, 1_000, 500, 2]);
+        assert_eq!(spans.concat(), text.replace('。', ""));
+    }
 }
