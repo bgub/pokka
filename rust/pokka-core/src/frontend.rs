@@ -866,6 +866,93 @@ impl PokkaFrontend {
         ids
     }
 
+    /// Canonicalize standard IPA or Misaki shorthand from an inline `[word](/ipa/)` override.
+    /// Mirrors `pokka.frontend.frontend._canonicalize_en_ipa` bit-for-bit.
+    fn canonicalize_en_ipa(&self, raw_ipa: &str) -> Option<String> {
+        let mut s = raw_ipa
+            .trim()
+            .trim_matches(['/', '[', ']'])
+            .replace(['.', ' '], "");
+        if s.is_empty() {
+            return None;
+        }
+        for (src, dst) in [
+            ("tʃ", "ʧ"),
+            ("t\u{0361}ʃ", "ʧ"),
+            ("dʒ", "ʤ"),
+            ("d\u{0361}ʒ", "ʤ"),
+            ("eɪ", "A"),
+            ("aɪ", "I"),
+            ("oʊ", "O"),
+            ("əʊ", "Q"),
+            ("aʊ", "W"),
+            ("ɔɪ", "Y"),
+            ("ɜr", "ɜɹ"),
+            ("ɜɹ", "ɜɹ"),
+            ("ɝ", "ɜɹ"),
+            ("ɚ", "əɹ"),
+        ] {
+            s = s.replace(src, dst);
+        }
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            let mapped = match ch {
+                'r' => 'ɹ',
+                'g' => 'ɡ',
+                'ɫ' => 'l',
+                'ɨ' => 'ᵻ',
+                'e' => 'ɛ',
+                'o' => 'ɔ',
+                'ɐ' => 'ʌ',
+                'ʉ' => 'u',
+                'ɵ' => 'ə',
+                c => c,
+            };
+            if !self.en_ipa_set.contains(&mapped) {
+                return None;
+            }
+            out.push(mapped);
+        }
+        Some(out)
+    }
+
+    /// Canonicalize standard French IPA from an inline `[word](/ipa/)` override.
+    /// Mirrors `pokka.frontend.frontend._canonicalize_fr_ipa` bit-for-bit.
+    fn canonicalize_fr_ipa(&self, raw_ipa: &str) -> Option<Vec<u32>> {
+        let s: String = raw_ipa
+            .trim()
+            .trim_matches(['/', '[', ']'])
+            .replace(['ˈ', 'ˌ', '.', ' '], "")
+            .nfd()
+            .collect();
+        if s.is_empty() {
+            return None;
+        }
+        let chars: Vec<char> = s.chars().collect();
+        let mut ids = Vec::with_capacity(chars.len());
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = match chars[i] {
+                'ɡ' => 'g',
+                'ʼ' => 'ʔ',
+                'r' | 'ʀ' | 'x' => 'ʁ',
+                'ɪ' => 'i',
+                'ʊ' => 'u',
+                c => c,
+            };
+            let key = if i + 1 < chars.len() && chars[i + 1] == '\u{0303}' {
+                i += 2;
+                format!("<fr:{ch}\u{0303}>")
+            } else {
+                i += 1;
+                format!("<fr:{ch}>")
+            };
+            let id = self.tokenizer.token_to_id(&key)?;
+            ids.push(id);
+        }
+        Some(ids)
+    }
+
     fn encode_en(&self, norm: &str, variety: Option<&str>) -> Vec<u32> {
         let Some(lex) = self.en_dict(variety) else {
             return self.tokenizer.encode_literal(norm);
@@ -885,6 +972,10 @@ impl PokkaFrontend {
                 let mut pos_tokens: Vec<&str> = Vec::with_capacity(n);
                 let mut map = vec![None; n];
                 for (idx, &tok) in items.iter().enumerate() {
+                    if let Some((word, _)) = split_inline_override(tok) {
+                        pos_tokens.push(word);
+                        continue;
+                    }
                     if tok.chars().next().is_some_and(char::is_alphabetic) {
                         map[idx] = Some(pos_tokens.len());
                         pos_tokens.push(tok);
@@ -917,6 +1008,19 @@ impl PokkaFrontend {
 
         while i < n {
             let tok = items[i];
+            if let Some((word, raw_ipa)) = split_inline_override(tok) {
+                if let Some(ipa) = self.canonicalize_en_ipa(raw_ipa) {
+                    let p_ids = self.en_ipa_to_ids(&ipa);
+                    if !p_ids.is_empty() {
+                        emit_phon_with_space(self, &mut lit_buf, &p_ids, &mut out_ids);
+                        i += 1;
+                        continue;
+                    }
+                }
+                lit_buf.push_str(word);
+                i += 1;
+                continue;
+            }
             let first_ch = tok.chars().next().unwrap_or(' ');
             if first_ch.is_alphabetic() {
                 // Multi-word idiom check (3 words, then 2 words)
@@ -1038,6 +1142,16 @@ impl PokkaFrontend {
         let mut out_ids = Vec::new();
         let mut lit_buf = String::new();
         for tok in items {
+            if let Some((word, raw_ipa)) = split_inline_override(tok) {
+                if let Some(p_ids) = self.canonicalize_fr_ipa(raw_ipa) {
+                    if !p_ids.is_empty() {
+                        emit_phon_with_space(self, &mut lit_buf, &p_ids, &mut out_ids);
+                        continue;
+                    }
+                }
+                lit_buf.push_str(word);
+                continue;
+            }
             if tok.chars().next().is_some_and(char::is_alphabetic) {
                 if let Some(syms) = self.lookup_fr_word(tok, lex) {
                     let mut p_ids = Vec::new();
@@ -1273,6 +1387,20 @@ fn split_fr_ipa(ipa: &str) -> Vec<String> {
         }
     }
     out
+}
+
+fn split_inline_override(tok: &str) -> Option<(&str, &str)> {
+    let rest = tok.strip_prefix('[')?.strip_suffix("/)")?;
+    let (word, ipa) = rest.rsplit_once("](/")?;
+    if word.is_empty()
+        || ipa.is_empty()
+        || word.contains('[')
+        || word.contains(']')
+        || ipa.contains('/')
+    {
+        return None;
+    }
+    Some((word, ipa))
 }
 
 fn tokenize_latin_items(s: &str, french: bool) -> Vec<&str> {

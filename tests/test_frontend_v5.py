@@ -309,6 +309,22 @@ def test_english_punctuation_and_inline_override(fe: PokkaV5Frontend):
         t for t in ov if t in {"<en:ɹ>", "<en:i>", "<en:ː>", "<en:d>"}
     ][:4]
 
+    # Rust runtime (`allow_overrides=False` default path) matches Python `allow_overrides=True`
+    # bit-for-bit on standard IPA, Misaki shorthand, invalid fallback, and POS heteronym context.
+    for sample in (
+        "[macOS](/ˌmækoʊˈɛs/)",
+        "[macOS](/mˌækOˈɛs/)",
+        "I [read](/riːd/) daily.",
+        "She read about [macOS](/ˌmækoʊˈɛs/) yesterday.",
+        "Hello [fake](/xyz/)!",
+    ):
+        assert fe.encode("en", sample, variety="en-US") == fe.encode_batch(
+            "en", [sample], variety="en-US", allow_overrides=True
+        )[0], f"Rust/Python inline IPA mismatch for {sample!r}"
+    assert tok_strs(fe, "en", "[macOS](/ˌmækoʊˈɛs/)", variety="en-US") == [
+        "<en:ˌ>", "<en:m>", "<en:æ>", "<en:k>", "<en:O>", "<en:ˈ>", "<en:ɛ>", "<en:s>",
+    ]
+
 
 def test_french_elisions_liaison_and_isolation(fe: PokkaV5Frontend):
     # Hard silent-letter French word: monsieur -> m ə s j ø
@@ -327,9 +343,13 @@ def test_french_elisions_liaison_and_isolation(fe: PokkaV5Frontend):
     # Verify nasal vowel atomic token in "temps" -> <fr:t><fr:ɑ̃>
     assert tok_strs(fe, "fr", "temps") == ["<fr:t>", "<fr:ɑ\u0303>"]
 
-    # French inline override
+    # French inline override (both Python and default Rust runtime)
     ov_fr = tok_strs(fe, "fr", "[chat](/ʃa/)", allow_overrides=True)
     assert ov_fr == ["<fr:ʃ>", "<fr:a>"]
+    for sample in ("[chat](/ʃa/)", "Bonjour [maison](/mɛzɔ̃/)!", "[fake](/xyz/)"):
+        assert fe.encode("fr", sample) == fe.encode_batch(
+            "fr", [sample], allow_overrides=True
+        )[0], f"Rust/Python FR inline IPA mismatch for {sample!r}"
 
     # Regression checks for real-corpus French bugs:
     # 1. Pronoun 'y' ("il y a", "j'y") -> /i/, NEVER /igʁɛk/!
