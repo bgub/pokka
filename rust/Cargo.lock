@@ -722,7 +722,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pokka-cli"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "pokka-core",
  "serde_json",
@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "pokka-core"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "bytemuck",
  "flate2",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "pokka-py"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "numpy",
  "pokka-core",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "pokka-wasm"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "js-sys",
  "pokka-core",
