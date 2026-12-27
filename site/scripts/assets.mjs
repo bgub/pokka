@@ -22,6 +22,7 @@ async function prepare() {
     const cached = await local(out);
     if (cached && digest(cached) === hash) continue;
     let data = await local(join(archive, file));
+    if (data && digest(data) !== hash) data = undefined;
     if (!data) {
       const urls = [new URL(file, "https://pokka.bgub.dev/")];
       if (file.startsWith("demo/pkg/")) {
