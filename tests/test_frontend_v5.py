@@ -185,7 +185,7 @@ def test_english_normalizer_numbers_acronyms_abbrevs(fe: PokkaV5Frontend):
     assert normalize_text("NASA", "en", en_known_words=lex) == "NASA"
     assert normalize_text("NATO", "en", en_known_words=lex) == "NATO"
     assert normalize_text("Dr. Smith lives on Main St.", "en", en_known_words=lex) == (
-        "Doctor Smith lives on Main Street"
+        "Doctor Smith lives on Main Street."
     )
     assert normalize_text("St. Louis at 120 km/h", "en", en_known_words=lex) == (
         "Saint Louis at one hundred twenty kilometers per hour"
@@ -202,7 +202,7 @@ def test_english_normalizer_numbers_acronyms_abbrevs(fe: PokkaV5Frontend):
         "minus forty-two point five degrees Celsius and minus five dollars and twenty cents"
     )
     assert normalize_text("+3.5% at 8 AM, 5 p.m., 10 a.m., and 8:05 a.m.", "en", en_known_words=lex) == (
-        "plus three point five percent at eight A M, five P M, ten A M, and eight oh five A M"
+        "plus three point five percent at eight A M, five P M, ten A M, and eight oh five A M."
     )
     assert normalize_text("Chapter IV: Ph.D. in LA LA LAND", "en", en_known_words=lex) == (
         "Chapter IV: P H D in LA LA LAND"
@@ -221,7 +221,7 @@ def test_english_normalizer_numbers_acronyms_abbrevs(fe: PokkaV5Frontend):
 
     # Context-gated month/day abbreviations, ranges, and date ordinals (with false-positive guards)
     assert normalize_text("Meeting on Mon, Oct. 15, 2026 at 3:30 PM.", "en", en_known_words=lex) == (
-        "Meeting on Monday, October fifteenth, twenty twenty-six at three thirty P M"
+        "Meeting on Monday, October fifteenth, twenty twenty-six at three thirty P M."
     )
     assert normalize_text("Open Mon-Fri, 9am to 5pm; Q4 is Oct–Dec.", "en", en_known_words=lex) == (
         "Open Monday through Friday, nine A M to five P M; Q four is October through December."

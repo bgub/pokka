@@ -355,16 +355,6 @@ impl CompactStrMap {
         std::str::from_utf8(&self.arena[vo as usize..vo as usize + vl as usize]).ok()
     }
 
-    #[inline]
-    pub(crate) fn contains_key(&self, key: &str) -> bool {
-        let target = key.as_bytes();
-        self.entries
-            .binary_search_by(|&(ko, kl, _, _)| {
-                self.arena[ko as usize..ko as usize + kl as usize].cmp(target)
-            })
-            .is_ok()
-    }
-
     pub(crate) fn max_key_chars(&self) -> usize {
         self.entries
             .iter()
@@ -511,11 +501,6 @@ impl<'de> Deserialize<'de> for EnDict {
 }
 
 impl EnDict {
-    #[inline]
-    fn contains_key(&self, word: &str) -> bool {
-        self.ipa.contains_key(word) || self.heteronyms.contains_key(word)
-    }
-
     #[inline]
     fn get(&self, word: &str) -> Option<EnEntry<'_>> {
         if let Some(s) = self.ipa.get(word) {
@@ -1178,13 +1163,7 @@ impl PokkaFrontend {
         } else {
             language
         };
-        crate::normalizer::normalize_text(
-            text,
-            lang,
-            |w| self.en_dict(variety).is_some_and(|d| d.contains_key(w)),
-            variety,
-            false,
-        )
+        crate::normalizer::normalize_text(text, lang, variety, false)
     }
 
     /// Use the host's contextual pronunciation provider for Japanese.

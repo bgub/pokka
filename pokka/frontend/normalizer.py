@@ -1,18 +1,9 @@
-"""Shared Rust normalizer and compatibility helpers for training scripts."""
+"""Shared Rust normalizer (backed by `intone`) and compatibility helpers."""
 
 from pokka._native import (
     NORMALIZER_VERSION,
     clean_text,
-    en_decimal_to_words,
-    en_digits_to_words,
-    en_int_to_words,
-    en_ordinal_to_words,
-    en_year_to_words,
-    fr_decimal_to_words,
-    fr_int_to_words,
-    fr_ordinal_to_words,
     normalize_text,
-    zh_int_to_words,
 )
 
 
@@ -35,18 +26,9 @@ def normalize_yue(text):
 __all__ = [
     "NORMALIZER_VERSION",
     "clean_text",
-    "en_decimal_to_words",
-    "en_digits_to_words",
-    "en_int_to_words",
-    "en_ordinal_to_words",
-    "en_year_to_words",
-    "fr_decimal_to_words",
-    "fr_int_to_words",
-    "fr_ordinal_to_words",
     "normalize_en",
     "normalize_fr",
     "normalize_text",
     "normalize_yue",
     "normalize_zh",
-    "zh_int_to_words",
 ]

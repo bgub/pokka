@@ -13,12 +13,114 @@ pub mod vocos;
 #[cfg(any(feature = "wgpu-gpu", feature = "wgpu-web"))]
 pub mod wgpu_backend;
 
-pub use pokka_text::{language, pos_tagger};
+pub mod language {
+    pub use intone::detect_language as detect;
+}
 
-/// Sentence/clause chunking re-exported from [`pokka_text::chunking`] with Pokka's
-/// per-language token budget defaults.
+/// English POS tagger re-exported from [`intone::pos`] with Pokka's Misaki
+/// heteronym resolution rules.
+pub mod pos_tagger {
+    pub use intone::pos::{tokenize_en, EnPosTagger};
+
+    use std::collections::HashMap;
+
+    const NON_POS_KEYS: &[&str] = &[
+        "STRONG",
+        "CONSONANT",
+        "VOWEL",
+        "ARGUE",
+        "DRAIN",
+        "SEW",
+        "None",
+    ];
+
+    /// Return true if a Misaki dict entry is POS-keyed (and not semantic/phonological/weak-strong).
+    pub fn is_resolvable_heteronym(entry: &HashMap<String, Option<String>>) -> bool {
+        !entry.keys().any(|k| NON_POS_KEYS.contains(&k.as_str()))
+    }
+
+    /// Resolve a Misaki heteronym dict using a Penn Treebank POS tag.
+    ///
+    /// Mirrors `pokka.frontend.pos_tagger.resolve_en_heteronym` bit-for-bit.
+    pub fn resolve_en_heteronym<'a>(
+        word: &str,
+        entry: &'a HashMap<String, Option<String>>,
+        tag: &str,
+        next_word: Option<&str>,
+    ) -> Option<&'a str> {
+        if !is_resolvable_heteronym(entry) {
+            return None;
+        }
+
+        let low = word.to_lowercase();
+
+        // `used`: /jˈust/ ONLY when immediately followed by "to" (case-insensitive);
+        // otherwise /jˈuzd/ ("He used a hammer").
+        if low == "used" {
+            let key = if next_word.is_some_and(|nw| nw.eq_ignore_ascii_case("to")) {
+                "VBD"
+            } else {
+                "DEFAULT"
+            };
+            return entry.get(key).and_then(|v| v.as_deref());
+        }
+
+        // `Polish` vs `polish`: capitalized `Polish` -> /pˈOlɪʃ/ unless verb ("Polish the silver");
+        // lowercase `polish` (verb or noun, e.g. "nail polish") -> /pˈɑlɪʃ/.
+        if low == "polish" {
+            let key = if word == "Polish" && !tag.starts_with("VB") {
+                "ADJ"
+            } else {
+                "VERB"
+            };
+            return entry.get(key).and_then(|v| v.as_deref());
+        }
+
+        // Exact PTB tag first (VBD, VBN, DT only — intentionally excluding VBP so
+        // present non-3sg "I read books" uses DEFAULT /ɹˈid/ instead of past tense).
+        if matches!(tag, "VBD" | "VBN" | "DT") {
+            if let Some(val) = entry.get(tag) {
+                return val.as_deref();
+            }
+        }
+
+        // Coarse Penn Treebank -> Misaki tag mapping.
+        let mapped = if tag.starts_with("NN") {
+            Some("NOUN")
+        } else if tag.starts_with("VB") {
+            Some("VERB")
+        } else if tag.starts_with("JJ") {
+            Some("ADJ")
+        } else if tag.starts_with("RB") {
+            Some("ADV")
+        } else {
+            None
+        };
+
+        if let Some(mkey) = mapped {
+            if let Some(val) = entry.get(mkey) {
+                return val.as_deref();
+            }
+        }
+
+        entry.get("DEFAULT").and_then(|v| v.as_deref())
+    }
+}
+
+fn raw_intone_tags() -> intone::Tags {
+    intone::Tags {
+        ssml: intone::TagMode::Text,
+        bracketed: intone::TagMode::Text,
+        angle_tags: intone::TagMode::Text,
+        parenthesized: intone::TagMode::Text,
+    }
+}
+
+/// Sentence/clause chunking backed by [`intone::chunk_with`] with Pokka's
+/// per-language token budget defaults, single-newline paragraph breaks, and
+/// short-tail merging.
 pub mod chunking {
-    pub use pokka_text::chunking::*;
+    use super::raw_intone_tags;
 
     /// Recommended per-chunk token budget by language.
     /// Cantonese (`yue`) emits 3 phonetic tokens per character (onset + rime + tone)
@@ -30,28 +132,139 @@ pub mod chunking {
             _ => 280,
         }
     }
+
+    enum SplitErr<E> {
+        Count(E),
+        Lang,
+    }
+
+    impl<E> From<intone::UnsupportedLanguage> for SplitErr<E> {
+        fn from(_: intone::UnsupportedLanguage) -> Self {
+            Self::Lang
+        }
+    }
+
+    fn needs_space_between(left: &str, right: &str) -> bool {
+        let is_cjk = |c: char| {
+            matches!(
+                c as u32,
+                0x3000..=0x303F | 0x3040..=0x30FF | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF01..=0xFF60
+            )
+        };
+        let (Some(a), Some(b)) = (left.chars().next_back(), right.chars().next()) else {
+            return false;
+        };
+        !(is_cjk(a) && is_cjk(b))
+    }
+
+    /// Split `text` into `(chunk, is_paragraph_end)` pairs bounded by `count(chunk) <= max`.
+    pub fn split<E>(
+        text: &str,
+        max: usize,
+        by_sentence: bool,
+        min: usize,
+        mut count: impl FnMut(&str) -> Result<usize, E>,
+    ) -> Result<Vec<(String, bool)>, E> {
+        // Use `"fa"` with `expand: false` so `intone`'s internal Unicode cleanup preserves
+        // ZWNJ/ZWJ joiners and leaves curly apostrophes untouched until per-language normalization.
+        let opts = intone::Options {
+            lang: "fa".to_string(),
+            expand: false,
+            tags: raw_intone_tags(),
+            ..intone::Options::default()
+        };
+        let cfg = intone::ChunkConfig {
+            max_chars: max,
+            min_chars: if !by_sentence {
+                Some(vec![max])
+            } else if min > 0 {
+                Some(vec![min])
+            } else {
+                None
+            },
+            abbreviations: Vec::new(),
+        };
+
+        let mut chunks: Vec<(String, bool)> = Vec::new();
+        for para in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            let mut line_chunks = match intone::chunk_with(para, cfg.clone(), &opts, |s| {
+                count(s).map_err(SplitErr::Count)
+            }) {
+                Ok(c) => c,
+                Err(SplitErr::Count(e)) => return Err(e),
+                Err(SplitErr::Lang) => unreachable!("static lang 'fa' is supported"),
+            };
+            if line_chunks.is_empty() {
+                continue;
+            }
+            if let Some(last) = chunks.last_mut() {
+                last.1 = true;
+            }
+            if by_sentence && min > 0 && line_chunks.len() >= 2 {
+                let tail_len = count(&line_chunks.last().unwrap().text)?;
+                if tail_len < min {
+                    let prev_idx = line_chunks.len() - 2;
+                    let sep = if needs_space_between(
+                        &line_chunks[prev_idx].text,
+                        &line_chunks[prev_idx + 1].text,
+                    ) {
+                        " "
+                    } else {
+                        ""
+                    };
+                    let combined = format!(
+                        "{}{sep}{}",
+                        line_chunks[prev_idx].text,
+                        line_chunks[prev_idx + 1].text
+                    );
+                    if count(&combined)? <= max {
+                        line_chunks.pop();
+                        line_chunks[prev_idx].text = combined;
+                    }
+                }
+            }
+            chunks.extend(line_chunks.into_iter().map(|c| (c.text, false)));
+        }
+        Ok(chunks)
+    }
 }
 
-/// Multilingual text normalizer re-exported from [`pokka_text::normalizer`] with
-/// Pokka reserved-tag and inline pronunciation-override preservation.
+/// Multilingual text normalizer backed by [`intone`] with Pokka reserved-tag
+/// and inline pronunciation-override preservation.
 pub mod normalizer {
-    pub use pokka_text::normalizer::*;
-
+    use super::raw_intone_tags;
     use regex::Regex;
     use std::sync::OnceLock;
 
+    pub const NORMALIZER_VERSION: &str = "5.0.2";
+
+    /// Strip emojis, control/format chars, normalize whitespace & NFC without expanding numbers.
+    pub fn clean_text(text: &str, language: &str) -> String {
+        let mut opts = intone::Options {
+            lang: language.to_string(),
+            expand: false,
+            tags: raw_intone_tags(),
+            ..intone::Options::default()
+        };
+        match intone::normalize(text, &opts) {
+            Ok(s) => s,
+            Err(_) => {
+                // Fallback with neutral cleanup (keep_joiners=false, latin_apos=false).
+                opts.lang = "ru".to_string();
+                intone::normalize(text, &opts).unwrap_or_else(|_| text.to_string())
+            }
+        }
+    }
+
     /// Normalize text while preserving Pokka reserved tags (`<|...|>`, `<en:...>`, ...)
     /// and optional inline pronunciation overrides (`[word](/ipa/)`, `[pinyin1]`).
-    pub fn normalize_text<F>(
+    pub fn normalize_text(
         text: &str,
         language: &str,
-        en_is_known: F,
         variety: Option<&str>,
         preserve_overrides: bool,
-    ) -> String
-    where
-        F: Fn(&str) -> bool,
-    {
+    ) -> String {
         static PATTERNS: OnceLock<(Regex, Regex, Regex)> = OnceLock::new();
         let (re_reserved, re_en_fr_ov, re_cjk_ov) = PATTERNS.get_or_init(|| {
             (
@@ -60,23 +273,32 @@ pub mod normalizer {
                 Regex::new(r"\[(?:[a-züê:]+[1-6]|[ぁ-ゖァ-ヺー]+)\]").unwrap(),
             )
         });
-        let ov_re = if matches!(language, "en" | "fr") {
-            re_en_fr_ov
-        } else {
-            re_cjk_ov
-        };
-        let both = [re_reserved, ov_re];
-        let reserved_only = [re_reserved];
-        let opts = NormalizeOptions {
-            variety,
-            is_known_en_word: Some(&en_is_known),
-            preserve_patterns: if preserve_overrides {
-                &both
+        let mut preserve_patterns = vec![re_reserved.clone()];
+        if preserve_overrides {
+            if matches!(language, "en" | "fr") {
+                preserve_patterns.push(re_en_fr_ov.clone());
             } else {
-                &reserved_only
-            },
+                preserve_patterns.push(re_cjk_ov.clone());
+            }
+        }
+        let lang_tag = match (language, variety) {
+            ("en", Some(v)) => v,
+            _ => language,
         };
-        normalize_with(text, language, &opts)
+        let mut opts = intone::Options {
+            lang: lang_tag.to_string(),
+            tags: raw_intone_tags(),
+            preserve_patterns,
+            ..intone::Options::default()
+        };
+        match intone::normalize(text, &opts) {
+            Ok(s) => s,
+            Err(_) if lang_tag != language => {
+                opts.lang = language.to_string();
+                intone::normalize(text, &opts).unwrap_or_else(|_| clean_text(text, language))
+            }
+            Err(_) => clean_text(text, language),
+        }
     }
 }
 

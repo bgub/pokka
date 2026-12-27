@@ -50,7 +50,7 @@ wav, info = tts.generate("Shall we take the lift?", lang="en", variety="en-GB")
 
 ## Automatic detection
 
-`lang="auto"` guesses the language from the text. It's reliable for languages with their own script, such as Thai or Korean. Text in the Latin alphabet is often mistaken for another language, especially short phrases: "Guten Morgen, wie geht es dir?" is taken for English. Set the language yourself when you know it.
+`lang="auto"` detects the language from the text using Unicode scripts and word/trigram frequency profiles (via `intone`). It works well on full sentences, and falls back to English when very short or ambiguous text doesn't clearly match a language. Set the language yourself when you know it.
 
 Pokka reads each request in one language. For text that switches between languages, generate each part separately and use the same voice.
 

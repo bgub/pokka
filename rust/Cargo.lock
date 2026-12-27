@@ -396,6 +396,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "intone"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "157ced67a0c0af18fc688b4b4c76cbcfd61fca1e98efb06335691bb65caa8144"
+dependencies = [
+ "flate2",
+ "regex",
+ "unicode-general-category",
+ "unicode-normalization",
+ "unicode-script",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -722,10 +735,10 @@ dependencies = [
  "bytemuck",
  "flate2",
  "half",
+ "intone",
  "metal",
  "ndarray",
  "objc",
- "pokka-text",
  "pollster",
  "realfft",
  "regex",
@@ -744,17 +757,6 @@ dependencies = [
  "numpy",
  "pokka-core",
  "pyo3",
-]
-
-[[package]]
-name = "pokka-text"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "regex",
- "unicode-general-category",
- "unicode-normalization",
- "unicode-script",
 ]
 
 [[package]]
