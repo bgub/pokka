@@ -5,6 +5,8 @@ use crate::safetensors::SafeTensors;
 mod simd_arm;
 #[cfg(target_arch = "x86_64")]
 mod simd_x86;
+#[cfg(target_arch = "x86_64")]
+mod simd_x86_gemm;
 
 #[cfg(target_os = "macos")]
 #[link(name = "Accelerate", kind = "framework")]
@@ -100,6 +102,13 @@ pub fn sgemm_nt(m: usize, n: usize, k: usize, alpha: f32, a: &[f32], b: &[f32], 
         }
         return;
     }
+    #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+    if simd_x86::has_avx2_fma() {
+        unsafe {
+            simd_x86_gemm::sgemm_nt_avx2_fma(m, n, k, alpha, a, b, c);
+        }
+        return;
+    }
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     {
         use ndarray::{ArrayView2, ArrayViewMut2};
@@ -144,6 +153,13 @@ pub fn sgemm_nn(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32
                 c.as_mut_ptr(),
                 n as i32,
             );
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+    if simd_x86::has_avx2_fma() {
+        unsafe {
+            simd_x86_gemm::sgemm_nn_avx2_fma(m, n, k, a, b, c);
         }
         return;
     }
@@ -633,6 +649,10 @@ impl QLinear {
         if self.try_matmul_q8_i8(x, t, row_start, out_dim, bias, out) {
             return;
         }
+        #[cfg(target_arch = "x86_64")]
+        if t >= 2 && self.try_matmul_avx2_fma(x, t, row_start, out_dim, bias, out) {
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if t >= 8 && self.try_matmul_sgemm_tiled(x, t, row_start, out_dim, bias, out) {
             return;
@@ -814,6 +834,102 @@ impl QLinear {
         }
 
         false
+    }
+
+    /// Cache-blocked 6x16 AVX2+FMA batched GEMM for `Q8_64`, `Q4_64`, and `F32` weights (`t >= 2`).
+    /// Fuses quantized weight dequantization directly into L1d-resident `[kc, 16]` panels with
+    /// zero heap allocations and zero redundant re-packing of `x`.
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_matmul_avx2_fma(
+        &self,
+        x: &[f32],
+        t: usize,
+        row_start: usize,
+        out_dim: usize,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+    ) -> bool {
+        let in_dim = self.in_dim;
+        if in_dim == 0 || !simd_x86::has_avx2_fma() {
+            return false;
+        }
+        let n_panels = out_dim.div_ceil(16);
+        let min_panels = (32768 / (t * in_dim).max(64)).clamp(1, 8);
+        let out_ptr = out.as_mut_ptr() as usize;
+
+        match &self.weights {
+            LinearWeights::Q8 {
+                packed,
+                scales,
+                qbiases,
+                group_size: 64,
+            } if in_dim.is_multiple_of(64) => {
+                let ng = in_dim / 64;
+                pool::parallel_for(n_panels, min_panels, |p0, p1| unsafe {
+                    simd_x86_gemm::matmul_q8_64_avx2_fma_range(
+                        x,
+                        t,
+                        in_dim,
+                        ng,
+                        packed,
+                        scales,
+                        qbiases,
+                        bias,
+                        row_start,
+                        p0 * 16,
+                        (p1 * 16).min(out_dim),
+                        out_ptr as *mut f32,
+                        out_dim,
+                    );
+                });
+                true
+            }
+            LinearWeights::Q4 {
+                packed,
+                scales,
+                qbiases,
+                group_size: 64,
+            } if in_dim.is_multiple_of(64) => {
+                let ng = in_dim / 64;
+                pool::parallel_for(n_panels, min_panels, |p0, p1| unsafe {
+                    simd_x86_gemm::matmul_q4_64_avx2_fma_range(
+                        x,
+                        t,
+                        in_dim,
+                        ng,
+                        packed,
+                        scales,
+                        qbiases,
+                        bias,
+                        row_start,
+                        p0 * 16,
+                        (p1 * 16).min(out_dim),
+                        out_ptr as *mut f32,
+                        out_dim,
+                    );
+                });
+                true
+            }
+            LinearWeights::F32 { weight } => {
+                pool::parallel_for(n_panels, min_panels, |p0, p1| unsafe {
+                    simd_x86_gemm::matmul_f32_avx2_fma_range(
+                        x,
+                        t,
+                        in_dim,
+                        weight,
+                        bias,
+                        row_start,
+                        p0 * 16,
+                        (p1 * 16).min(out_dim),
+                        out_ptr as *mut f32,
+                        out_dim,
+                    );
+                });
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Native CPU SGEMM path (`t >= 8`): Accelerate AMX/SME on macOS, `matrixmultiply` on Linux/Windows.
@@ -2126,6 +2242,108 @@ mod tests {
                     ref_v += a[i * k + p] * b_nn[p * n + j];
                 }
                 assert!((c_nn[i * n + j] - ref_v).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn linear_matmul_multiblock_and_tails_match_reference() {
+        let mut seed = 0x9876_5432_10fe_dcba_u64;
+        let in_dim = 320; // > 256 (KC) to exercise multi-KC accumulation
+        for &(out_dim, with_bias) in &[(149usize, true), (155usize, false)] {
+            let w_f32 = lcg_vec(&mut seed, out_dim * in_dim, 0.35);
+            let b_opt = with_bias.then(|| lcg_vec(&mut seed, out_dim, 0.25));
+            let lin_f32 = QLinear::from_dense(in_dim, out_dim, w_f32.clone(), b_opt.clone());
+            let lin_q8 = QLinear::from_dense_as_q8(in_dim, out_dim, &w_f32, b_opt.clone());
+            let mut w_q8_ref = vec![0.0f32; out_dim * in_dim];
+            if let LinearWeights::Q8 {
+                packed,
+                scales,
+                qbiases,
+                ..
+            } = &lin_q8.weights
+            {
+                let ng = in_dim / 64;
+                for r in 0..out_dim {
+                    for g in 0..ng {
+                        for k in 0..64 {
+                            w_q8_ref[r * in_dim + g * 64 + k] = packed[r * in_dim + g * 64 + k]
+                                as f32
+                                * scales[r * ng + g]
+                                + qbiases[r * ng + g];
+                        }
+                    }
+                }
+            }
+            let (lin_q4, w_q4_ref) = make_q4_linear(&mut seed, in_dim, out_dim, with_bias);
+
+            for &t in &[2usize, 4, 5, 6, 7, 13, 25] {
+                let x = lcg_vec(&mut seed, t * in_dim, 0.8);
+                for (name, lin, w_ref, bias) in [
+                    ("f32", &lin_f32, &w_f32, lin_f32.bias.as_deref()),
+                    ("q8", &lin_q8, &w_q8_ref, lin_q8.bias.as_deref()),
+                    ("q4", &lin_q4, &w_q4_ref, lin_q4.bias.as_deref()),
+                ] {
+                    let expected = ref_matmul(&x, w_ref, bias, t, in_dim, out_dim);
+                    let mut got = vec![0.0f32; t * out_dim];
+                    lin.matmul_rows(&x, t, &mut got);
+                    let max_err = got
+                        .iter()
+                        .zip(&expected)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    let is_i8_q8 = name == "q8" && (t <= 7 || cfg!(target_arch = "x86_64"));
+                    let tol = if is_i8_q8 { 0.08 } else { 1e-3 };
+                    assert!(
+                        max_err < tol,
+                        "{name} out={out_dim} bias={with_bias} t={t} max_err={max_err} (tol={tol})"
+                    );
+                }
+            }
+
+            // Range slice crossing NR_BLOCK=64 and non-multiple-of-16 boundaries
+            let t_rng = 11;
+            let x_rng = lcg_vec(&mut seed, t_rng * in_dim, 0.8);
+            let (rs, rc) = (19, 75);
+            for (name, lin) in [("f32", &lin_f32), ("q8", &lin_q8), ("q4", &lin_q4)] {
+                let mut full = vec![0.0f32; t_rng * out_dim];
+                let mut sub = vec![0.0f32; t_rng * rc];
+                lin.matmul_rows(&x_rng, t_rng, &mut full);
+                lin.matmul_rows_range(&x_rng, t_rng, rs, rc, &mut sub);
+                for ti in 0..t_rng {
+                    for c in 0..rc {
+                        let diff = (sub[ti * rc + c] - full[ti * out_dim + rs + c]).abs();
+                        assert!(diff < 1e-3, "{name} range diff={diff}");
+                    }
+                }
+            }
+        }
+
+        // Multi-KC sgemm_nt & sgemm_nn with odd m, n, k (> 256)
+        let (m, n, k) = (19, 75, 300);
+        let a = lcg_vec(&mut seed, m * k, 0.3);
+        let b_nt = lcg_vec(&mut seed, n * k, 0.3);
+        let mut c_nt = vec![0.0f32; m * n];
+        sgemm_nt(m, n, k, 0.125, &a, &b_nt, &mut c_nt);
+        for i in 0..m {
+            for j in 0..n {
+                let mut ref_v = 0.0f32;
+                for p in 0..k {
+                    ref_v += a[i * k + p] * b_nt[j * k + p];
+                }
+                assert!((c_nt[i * n + j] - ref_v * 0.125).abs() < 1e-3);
+            }
+        }
+        let b_nn = lcg_vec(&mut seed, k * n, 0.3);
+        let mut c_nn = vec![0.0f32; m * n];
+        sgemm_nn(m, n, k, &a, &b_nn, &mut c_nn);
+        for i in 0..m {
+            for j in 0..n {
+                let mut ref_v = 0.0f32;
+                for p in 0..k {
+                    ref_v += a[i * k + p] * b_nn[p * n + j];
+                }
+                assert!((c_nn[i * n + j] - ref_v).abs() < 1e-3);
             }
         }
     }
