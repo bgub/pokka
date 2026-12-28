@@ -1,6 +1,6 @@
 # Get started
 
-Pokka turns text into speech on your own machine. It speaks 25 languages, streams audio as it's generated, and can copy a voice from a five-second recording.
+Pokka turns text into speech on your own machine. It speaks 25 languages, streams audio as it's generated, and can copy a voice from a 5–10 second recording.
 
 ## Install
 

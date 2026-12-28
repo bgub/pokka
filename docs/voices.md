@@ -25,7 +25,7 @@ You don't need a transcript of the recording. Only clone someone's voice if you 
 
 ### Record a good clip
 
-- **Use about five seconds of speech.** Pokka uses the first five seconds and ignores the rest, so trim any silence from the start.
+- **Use 5–10 seconds of speech (up to 30 s uploads).** Pokka trims silence and long pauses with voice-activity detection and packs up to 10 seconds of active speech (`max_seconds=10.0`). Longer clips give steadier voice fidelity than 3-second snippets.
 - **Record one person in a quiet room.** Noise and echo carry over into the new voice.
 - **Speak the way you want Pokka to sound.** It copies pace and tone as well as the voice.
 - **Save it as WAV, FLAC, MP3 or OGG.** Phone recordings are often `.m4a`, which Pokka can't open. Convert those first:
@@ -72,7 +72,7 @@ The file is a few kilobytes, and works on the command line with `-v my_voice.npy
 | `pt` | Portuguese, Male (FLEURS-R 1516) | Both | CC-BY-4.0 |
 | `ru` | Russian, Male (FLEURS-R 1564) | Both | CC-BY-4.0 |
 | `ru-f` | Russian, Female (FLEURS-R 1597) | Both | CC-BY-4.0 |
-| `ar` | Arabic, Female (FLEURS-R 1555) | Both | CC-BY-4.0 |
+| `ar` | Arabic, Female (FLEURS-R 1555, Egyptian speaker) | Both | CC-BY-4.0 |
 | `zh` | Mandarin, Female (AISHELL-3) | Both | Apache-2.0 |
 | `ja` | Japanese, Male (FLEURS-R 1615) | Both | CC-BY-4.0 |
 | `ja-f` | Japanese, Female (Lux 96kHz Studio) | Both | CC-BY-4.0 |

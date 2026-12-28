@@ -1,13 +1,36 @@
-# Pokka 1.0 Benchmarks
+# Pokka 1.1 Benchmarks
 
-Unless a section says otherwise, benchmarks were measured locally on an **Apple M4 Pro (16-core GPU, 48 GB unified RAM)** using the unified pure-Rust runtime (`pokka._native`) with per-sentence chunking and zero-latency chunk-edge silence trimming enabled.
+Unless a section says otherwise, benchmarks were measured locally on an **Apple M4 Pro (16-core GPU, 48 GB unified RAM)** using the unified pure-Rust runtime (`pokka._native`) with sentence/paragraph chunking (`merge_after_0` for long-form continuity) and zero-latency chunk-edge silence trimming enabled.
 
 - **Inference Settings:** Q8 transformer (`group_size=64`), pre-fused `Q8_64` `flow_net` (with FP32 activations/modulation/accumulation — `-63 MB` on disk vs FP32 with parity in 50-sentence A/B: `4.303` vs `4.314` UTMOS22, `29/50` clip wins), Q8 **Pokka Vocos** (`0.21 ms/f` on Metal `c=4`, `lookahead=2`), FP16 encoder-only Mimi (`7.6 ms` on Metal), `mimi_chunk_frames=4`, `temp=0.25`.
-- **Scoring Stack:** `mlx-community/whisper-large-v3-turbo` for space-delimited & general multilingual WER/CER, official Seed-TTS-Eval **`funasr/paraformer-zh`** for Mandarin (`zh`) CER, **`FunAudioLLM/SenseVoiceSmall`** (`language="yue"`) for Cantonese (`yue`) CER & Jyutping PER, **UTMOS22 strong** (`tarepan/SpeechMOS:v1.2.0`), **Praat HNR** (`dB`) & **Pitch Curvature** (`cents`), and **`microsoft/wavlm-base-plus-sv`** cosine similarity for zero-shot speaker preservation.
+- **Scoring Stack:** `mlx-community/whisper-large-v3-turbo` for space-delimited & general multilingual WER/CER, official Seed-TTS-Eval **`funasr/paraformer-zh`** for Mandarin (`zh`) CER, **`FunAudioLLM/SenseVoiceSmall`** (`language="yue"`) for Cantonese (`yue`) CER & Jyutping PER, **UTMOS22 strong** (`tarepan/SpeechMOS:v1.2.0`), **Praat HNR** (`dB`) & **Pitch Curvature** (`cents`), **`microsoft/wavlm-base-plus-sv`** / **WavLM-Large-SV** (`microsoft/wavlm-base-plus-sv` in Sections 3–4; `microsoft/wavlm-large` SV + SpeechBrain ECAPA-TDNN in Section 0) cosine similarity for zero-shot speaker preservation.
 
 ---
 
-## 1. Pokka 1.0 vs. Kokoro-82M Head-to-Head
+## 0. Pokka 1.1 vs. Pokka 1.0: Voice Cloning & Long-Form Continuity
+
+Pokka 1.1 is a drop-in upgrade (identical bundle sizes, speeds, and runtime API) combining decoupled voice/text `B=1` distillation, 10s-crop Flow-DPO speaker-fidelity polish, `10 s` VAD-packed reference voice encoding (trimming dead air from clips up to `30 s`), and `merge_after_0` long-form chunking (keeping Chunk 0 short for fast TTFA while merging subsequent sentences within each paragraph).
+
+### Zero-Shot Cloning Head-to-Head (WavLM-Large SV, ECAPA-TDNN, UTMOS22, Whisper WER)
+
+Evaluated on 128 unseen Seed-TTS-Eval EN speakers (`N=128`), 8 high-SNR clean voices (`Clean-8`), and 8 non-English languages (`es`, `fr`, `de`, `ru`, `ar`, `ja`, `zh`, `ko`; `N=32`) at `temp=0.25` with Pokka Vocos:
+
+| Model & Reference | Seed-128 WLM | Seed-128 ECAPA | Seed-128 UTMOS | Seed-128 WER | Clean-8 WLM / UTMOS / F0Δ | Multi-8 WLM / UTMOS | Caps |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Pokka 1.0 (`421M`, `5s`)** | 0.5343 | 0.7222 | 4.063 | 0.97% | 0.6737 / 4.117 / 1.44 st | 0.5847 / 3.089 | 0 |
+| **Pokka 1.1 (`421M`, `5s`)** | 0.5643 | 0.7298 | **4.134** | 1.12% | 0.7016 / 4.159 / **0.73 st** | **0.5999** / **3.235** | **0** |
+| **Pokka 1.1 (`421M`, `10s VAD`)** | **0.5676** *(+0.0333)* | **0.7316** | 4.107 | **0.97%** | **0.7180** / **4.252** / 0.93 st | **0.5999** / **3.235** | **0** |
+| **Pokka Mini 1.0 (`91M`, `5s`)** | 0.4946 | 0.7128 | 3.860 | 1.27% | 0.6138 / 3.959 / 1.32 st | 0.5616 / 2.930 | 0 |
+| **Pokka Mini 1.1 (`91M`, `5s`)** | 0.5299 | 0.7271 | 3.871 | 1.12% | 0.6497 / 3.949 / 0.84 st | **0.5824** / **2.946** | **0** |
+| **Pokka Mini 1.1 (`91M`, `10s VAD`)** | **0.5355** *(+0.0409)* | **0.7321** | **3.879** | **1.05%** | **0.6814** / 3.816 / 1.00 st | **0.5824** / **2.946** | **0** |
+
+- **91M Pokka Mini 1.1 matches or beats 421M Pokka 1.0 on speaker similarity** (`0.5355` vs `0.5343` Seed-128 WavLM-Large, `0.7321` vs `0.7222` ECAPA, `0.6814` vs `0.6737` Clean-8 WLM) at a quarter the size.
+- **Zero multilingual regression:** Multi-8 non-English WavLM and UTMOS both climb substantially (`+0.0152` WLM / `+0.146` UTMOS on Flagship; `+0.0208` WLM / `+0.016` UTMOS on Mini) with `0` caps.
+- **Long-form continuity (`50 s` multi-paragraph passages, `N=4` voices):** Combining `merge_after_0` chunking with `10 s` VAD-packed references improves full-passage WavLM (`+0.027`), chunk-to-chunk adjacent similarity (`+0.051`), chunk-boundary F0 jump (`-23%`), and chunk-boundary RMS jump (`-31%`) while keeping Chunk 0 TTFA unchanged.
+
+---
+
+## 1. Pokka vs. Kokoro-82M Head-to-Head *(1.0 baseline measurements)*
 
 ### Capabilities & Latency Matrix (Apple M4 Pro)
 

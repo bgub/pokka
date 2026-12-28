@@ -130,7 +130,7 @@ export const LANGUAGES = [
   {
     code: "ar",
     label: "Arabic (العربية)",
-    voices: [{ id: "ar", label: "Arabic (MSA)", variety: "ar-MSA" }],
+    voices: [{ id: "ar", label: "Arabic (Egyptian speaker)", variety: "ar-MSA" }],
     samples: [
       {
         label: "العربية",

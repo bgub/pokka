@@ -48,6 +48,12 @@ wav, info = tts.generate("Shall we take the lift?", lang="en", variety="en-GB")
 
 `variety` changes pronunciation. The voice you choose has an accent of its own, so match the two: `en-gb-m2` with `en-GB`, for example. In English, if you set `variety` without a voice, Pokka picks a matching one.
 
+## Arabic
+
+When `lang="ar"` is used without `variety`, Pokka defaults to `ar-MSA` (Modern Standard Arabic). The built-in `ar` voice comes from an Egyptian FLEURS-R speaker (`ar_eg`), so it may pronounce `ج` as Egyptian `[g]` even under `ar-MSA`; for strict MSA phonology, clone an MSA speaker.
+
+For undiacritized MSA text, you can pass an external diacritizer (such as CATT or Mishkal) via `PokkaTTS.from_pretrained(..., ar_diacritizer=fn)`. It runs automatically on undiacritized `ar-MSA` text while leaving user-supplied diacritics and dialect varieties (`ar-EG`, `ar-LEV`, `ar-GLF`, `ar-MAG`) untouched.
+
 ## Automatic detection
 
 `lang="auto"` detects the language from the text using Unicode scripts and word/trigram frequency profiles (via `intone`). It works well on full sentences, and falls back to English when very short or ambiguous text doesn't clearly match a language. Set the language yourself when you know it.

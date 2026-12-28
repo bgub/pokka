@@ -53,6 +53,6 @@ pokka --lang en -v my_voice.wav "Now it sounds like me." -o me.wav
 | `--backend` | `auto` | `metal`, `wgpu` or `cpu`. |
 | `--temp` | `0.25` | How much the delivery varies. Lower is steadier. |
 | `--seed` | `470` | Change it for a different reading of the same text. |
-| `--max-ref-seconds` | `5.0` | How much of a recording to use when cloning. |
+| `--max-ref-seconds` | `10.0` | How much active speech (after silence trimming) to pack when cloning. |
 | `--list-voices` | | List the voices and exit. |
 | `--version` | | Show the version and exit. |

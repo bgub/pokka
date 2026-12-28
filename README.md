@@ -1,8 +1,13 @@
-# Pokka 1.0
+# Pokka 1.1
 
 **Pokka** is a compact, fast, streaming multilingual text-to-speech family covering **25 languages** with **zero-shot voice cloning** and **40 built-in studio voices**, powered by a single unified **Rust runtime** (native Metal, WebGPU, CPU SIMD, and browser WASM — zero PyTorch or MLX inference dependency).
 
-**Pokka 1.0** ships in two Q8 tiers — **Pokka** (`421M`, all 25 languages, `497 MB` Q8) and **Pokka Mini** (`91M` backbone / `120M` with vocoder, top 15 languages, `162 MB` Q8 / `143 MB` web slim) — alongside canonical **PyTorch FP32** checkpoints and a standalone streaming **Pokka Vocos** vocoder for Kyutai Mimi latents on HuggingFace ([`bgub/pokka`](https://huggingface.co/bgub/pokka)).
+**Pokka 1.1** is a drop-in quality upgrade in the same two Q8 tiers — **Pokka** (`421M`, all 25 languages, `497 MB` Q8) and **Pokka Mini** (`91M` backbone / `120M` with vocoder, top 15 languages, `162 MB` Q8 / `143 MB` web slim) — alongside canonical **PyTorch FP32** checkpoints and a standalone streaming **Pokka Vocos** vocoder for Kyutai Mimi latents on HuggingFace ([`bgub/pokka`](https://huggingface.co/bgub/pokka)).
+
+**What's new in Pokka 1.1:**
+- **Stronger zero-shot voice cloning:** Decoupled voice/text `B=1` distillation + 10s-crop Flow-DPO lifts Seed-TTS-Eval EN (`N=128`) WavLM-Large similarity by **`+0.0333`** on Pokka (`0.5343 → 0.5676`, UTMOS `4.063 → 4.107`) and **`+0.0409`** on Pokka Mini (`0.4946 → 0.5355`, matching Pokka 1.0 421M at 1/4 the size), plus **`+0.146` UTMOS** across 8 non-English languages with zero caps.
+- **10s VAD-packed voice encoding:** `encode_voice` now accepts recordings up to `30 s`, trims silence/pauses via built-in Rust VAD, and packs up to `10 s` of active speech (`max_seconds=10.0`).
+- **Smoother long-form continuity:** Multi-sentence paragraphs keep Chunk 0 short for instant streaming TTFA, then merge subsequent sentences (`merge_after_0`) to reduce pitch/loudness resets across chunks.
 
 🎧 **Listen to live samples & blind comparisons:** [**pokka.bgub.dev**](https://pokka.bgub.dev)
 
@@ -12,13 +17,13 @@ This open-source work was sponsored by **[General Translation](https://generaltr
 
 - **Lightweight & self-contained:** `162 MB` (**Pokka Mini**) or `497 MB` (**Pokka**) on disk includes the Q8 transformer, pre-fused `Q8_64` flow head, Q8 **Pokka Vocos** vocoder, FP16 Mimi voice encoder, tokenizer, pure-Rust English POS heteronym tagger, pronunciation dictionaries, and built-in studio voices. Zero cloud calls, zero PyTorch or MLX dependency for inference.
 - **Ultra-fast with low-latency streaming:** On an Apple M4 Pro, **Pokka Mini runs at `75.4×` real-time (`15.1 ms` TTFA; `78.5×` / `8.7 ms` on paragraphs)** on Metal and **`39.7×` real-time** on pure-Rust CPU; **Pokka runs at `24.6×` real-time (`35.5 ms` TTFA)** on Metal and **`9.7×` real-time** on pure-Rust CPU — plus **`17.6×` RT WebGPU** and in-browser **WASM SIMD128** (`143 MB` slim bundle).
-- **Strong multilingual & zero-shot quality:** `4.325` EN Studio UTMOS22 (`11.85 dB` Praat HNR, `12.25 ¢` pitch curvature), `2.88%` 21-language MiniMax macro error (`2.78%` for Pokka Mini on its 14 languages, with `0` cap-hits in 2,100 clips; `2.08%` Cantonese CER), and `1.40%` Seed-TTS-Eval EN WER (`2.22–2.65%` ZH CER via official `paraformer-zh`) across 400 unseen speakers.
+- **Strong multilingual & zero-shot quality:** `4.325` EN Studio UTMOS22 (`11.85 dB` Praat HNR, `12.25 ¢` pitch curvature), `2.88%` 21-language MiniMax macro error (`2.78%` for Pokka Mini on its 14 languages, with `0` cap-hits in 2,100 clips; `2.08%` Cantonese CER), and `0.97%` Seed-TTS-Eval EN WER (`0.5676` WavLM-Large SV on Pokka 1.1, `0.5355` on Pokka Mini 1.1).
 - **Clean, zero-GPL pronunciation frontend:** Covers 25 languages (including `en-US` / `en-GB` / `en-AU`, `pt-BR` / `pt-PT`, and 5 Arabic varieties) with deterministic text normalization (numbers, currencies, calendar dates, unit codes, abbreviations), a built-in `1.29 MB` Averaged Perceptron English POS tagger (`98.9%` heteronym accuracy across 731 Misaki heteronyms, `0.005 ms` Rust overhead), and phonetic/stress rules.
-- **Zero-shot voice cloning + 40 built-in voices:** Clone a voice from just five seconds of audio, including across languages, or choose from 40 pre-encoded studio voices. Voice encoding takes approximately 7.6 ms on Metal.
+- **Zero-shot voice cloning + 40 built-in voices:** Clone a voice from a 5–10 second recording (with automatic VAD silence trimming on clips up to 30 s), including across languages, or choose from 40 pre-encoded studio voices. Voice encoding takes approximately 7.6 ms on Metal.
 
 ## Where it doesn't try to compete
 
-Pokka 1.0 is built for **fast, clean, everyday local speech** — reading articles/books, voice assistants, accessibility, and on-device apps. It is **not** trying to compete with frontier multi-billion-parameter cloud or voice-acting models on:
+Pokka 1.1 is built for **fast, clean, everyday local speech** — reading articles/books, voice assistants, accessibility, and on-device apps. It is **not** trying to compete with frontier multi-billion-parameter cloud or voice-acting models on:
 
 - **Theatrical emotion & acting control:** It reads naturally and conversationally, but does not take stage directions (`[whispering]`, `[crying]`, `[shouting]`), sing, or generate non-speech sound effects.
 - **Full-duplex audio dialog:** It is a text-to-speech model, not an end-to-end speech-to-speech LLM.
@@ -50,7 +55,7 @@ pokka "In 2026, lightweight speech models can finally run locally at real-time s
 # Pokka Mini (15 languages, 162 MB, 75x RT on M4 Pro) with a specific studio voice
 pokka --mini -v en-gb-m "Hello from Pokka Mini." -o mini.wav
 
-# Clone a voice from a 3–5 second clip
+# Clone a voice from a 5–10 second clip (automatically trims silence up to 30 s)
 pokka -v my_voice.wav "Hello in my cloned voice!" -o cloned.wav
 
 # List all built-in studio voices
@@ -78,8 +83,8 @@ wav, info = tts.generate(
 )
 sf.write("out.wav", wav, tts.SAMPLE_RATE)
 
-# Clone a voice from a five-second clip on any backend (~7.6 ms on Metal)
-# custom_voice = tts.encode_voice("my_voice.wav", max_seconds=5.0)
+# Clone a voice from a 5–10 second clip on any backend (~7.6 ms on Metal; trims silence automatically)
+# custom_voice = tts.encode_voice("my_voice.wav")
 # wav, info = tts.generate("Hello in my cloned voice!", lang="en", voice=custom_voice)
 ```
 

@@ -151,8 +151,20 @@ def _stage_bundle(src: Path, dst: Path, bundle_version: str) -> None:
         shutil.copy2(REPO_ROOT / "docs" / "voice-attribution.md", voices_dir / "ATTRIBUTION.md")
 
 
-def stage_release(release_dir: Path = DEFAULT_RELEASE_DIR) -> None:
+def stage_release(
+    release_dir: Path = DEFAULT_RELEASE_DIR,
+    *,
+    release_version: str = "1.1",
+    flag_bundle_src: Path = FLAG_BUNDLE_SRC,
+    mini_bundle_src: Path = MINI_BUNDLE_SRC,
+    web_bundle_src: Path = WEB_BUNDLE_SRC,
+    vocos_src: Path = VOCOS_SRC,
+    voices_src: Path | None = None,
+    pytorch_flagship_src: Path | None = None,
+    pytorch_mini_src: Path | None = None,
+) -> None:
     release_dir.mkdir(parents=True, exist_ok=True)
+    voices_root = voices_src if voices_src is not None else (flag_bundle_src / "voices")
 
     # 1. Shared frontend/ (tokenizer, pin, POS tagger, permissive dictionaries)
     fe_dst = _reset_dir(release_dir / "frontend")
@@ -163,9 +175,9 @@ def stage_release(release_dir: Path = DEFAULT_RELEASE_DIR) -> None:
     # 2. Shared voices/ (40 presets + cleaned voices.json + ATTRIBUTION.md)
     v_dst = _reset_dir(release_dir / "voices")
     (v_dst / "presets").mkdir()
-    reg_clean = _clean_voices_registry(VOICES_SRC / "voices.json")
+    reg_clean = _clean_voices_registry(voices_root / "voices.json", version=f"pokka-{release_version}-studio-cast")
     for entry in reg_clean["voices"]:
-        st_src = VOICES_SRC / entry["preset_file"]
+        st_src = voices_root / entry["preset_file"]
         shutil.copy2(st_src, v_dst / "presets" / st_src.name)
     (v_dst / "voices.json").write_text(
         json.dumps(reg_clean, indent=2, ensure_ascii=False) + "\n",
@@ -175,8 +187,8 @@ def stage_release(release_dir: Path = DEFAULT_RELEASE_DIR) -> None:
 
     # 3. Standalone pokka-vocos/ (streaming Pokka Vocos)
     voc_dst = _reset_dir(release_dir / "pokka-vocos")
-    shutil.copy2(VOCOS_SRC, voc_dst / "pokka-vocos.safetensors")
-    _, v_cfg = load_vocos_config(VOCOS_SRC)
+    shutil.copy2(vocos_src, voc_dst / "pokka-vocos.safetensors")
+    _, v_cfg = load_vocos_config(vocos_src)
     voc_cfg = {
         "name": "pokka-vocos",
         "version": "1.0.0",
@@ -186,7 +198,7 @@ def stage_release(release_dir: Path = DEFAULT_RELEASE_DIR) -> None:
     }
     (voc_dst / "config.json").write_text(json.dumps(voc_cfg, indent=2) + "\n", encoding="utf-8")
 
-    # 4. PyTorch model configs (weights staged in pokka*-pytorch/model.safetensors)
+    # 4. PyTorch model configs & optional checkpoints (staged in pokka*-pytorch/model.safetensors)
     pt_flag_dir = release_dir / "pokka-pytorch"
     pt_mini_dir = release_dir / "pokka-mini-pytorch"
     pt_flag_dir.mkdir(parents=True, exist_ok=True)
@@ -196,12 +208,16 @@ def stage_release(release_dir: Path = DEFAULT_RELEASE_DIR) -> None:
         REPO_ROOT / "training" / "configs" / "model_mini_12l_native_v2.yaml",
         pt_mini_dir / "model_mini.yaml",
     )
+    if pytorch_flagship_src is not None:
+        shutil.copy2(pytorch_flagship_src, pt_flag_dir / "model.safetensors")
+    if pytorch_mini_src is not None:
+        shutil.copy2(pytorch_mini_src, pt_mini_dir / "model.safetensors")
 
-    # 5. Self-contained Pokka 1.0 Q8 & slim WebGPU/WASM bundles
-    _stage_bundle(FLAG_BUNDLE_SRC, release_dir / "pokka-q8", "pokka-1.0-q8")
-    _stage_bundle(MINI_BUNDLE_SRC, release_dir / "pokka-mini-q8", "pokka-mini-1.0-q8")
-    if WEB_BUNDLE_SRC.is_dir():
-        _stage_bundle(WEB_BUNDLE_SRC, release_dir / "pokka-mini-web", "pokka-mini-1.0-web")
+    # 5. Self-contained Q8 & slim WebGPU/WASM bundles
+    _stage_bundle(flag_bundle_src, release_dir / "pokka-q8", f"pokka-{release_version}-q8")
+    _stage_bundle(mini_bundle_src, release_dir / "pokka-mini-q8", f"pokka-mini-{release_version}-q8")
+    if web_bundle_src.is_dir():
+        _stage_bundle(web_bundle_src, release_dir / "pokka-mini-web", f"pokka-mini-{release_version}-web")
 
     # 6. Single-source-of-truth README.md, LICENSE, and public docs/ copied from repo root
     shutil.copy2(REPO_ROOT / "LICENSE", release_dir / "LICENSE")
@@ -228,15 +244,33 @@ def stage_release(release_dir: Path = DEFAULT_RELEASE_DIR) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Stage Pokka 1.0 HuggingFace release directory.")
+    parser = argparse.ArgumentParser(description="Stage Pokka HuggingFace release directory.")
     parser.add_argument(
         "--out-dir",
         type=Path,
         default=DEFAULT_RELEASE_DIR,
         help=f"Output release directory (default: {DEFAULT_RELEASE_DIR})",
     )
+    parser.add_argument("--release-version", default="1.1")
+    parser.add_argument("--flagship-bundle", type=Path, default=FLAG_BUNDLE_SRC)
+    parser.add_argument("--mini-bundle", type=Path, default=MINI_BUNDLE_SRC)
+    parser.add_argument("--web-bundle", type=Path, default=WEB_BUNDLE_SRC)
+    parser.add_argument("--vocos-src", type=Path, default=VOCOS_SRC)
+    parser.add_argument("--voices-src", type=Path, default=None)
+    parser.add_argument("--pytorch-flagship", type=Path, default=None)
+    parser.add_argument("--pytorch-mini", type=Path, default=None)
     args = parser.parse_args()
-    stage_release(args.out_dir)
+    stage_release(
+        args.out_dir,
+        release_version=args.release_version,
+        flag_bundle_src=args.flagship_bundle,
+        mini_bundle_src=args.mini_bundle,
+        web_bundle_src=args.web_bundle,
+        vocos_src=args.vocos_src,
+        voices_src=args.voices_src,
+        pytorch_flagship_src=args.pytorch_flagship,
+        pytorch_mini_src=args.pytorch_mini,
+    )
 
 
 if __name__ == "__main__":

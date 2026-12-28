@@ -41,7 +41,7 @@ const PAGES = [
     file: "voices",
     group: "Use Pokka",
     nav: "Voices and cloning",
-    summary: "Listen to all 40 built-in voices, and clone your own from a five-second recording.",
+    summary: "Listen to all 40 built-in voices, and clone your own from a 5–10 second recording.",
   },
   {
     file: "languages",

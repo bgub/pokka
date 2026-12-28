@@ -18,6 +18,7 @@ Loading takes much longer than generating a sentence, so create one `PokkaTTS` a
 | `backend` | `"auto"` | `"metal"`, `"wgpu"` or `"cpu"`. Auto tries them in that order. |
 | `revision` | `None` | A specific Hugging Face revision, to pin the weights. |
 | `token` | `None` | A Hugging Face token, for private repos. |
+| `ar_diacritizer` | `None` | Optional `Callable[[str], str]` that adds Arabic tashkeel to undiacritized `ar-MSA` text. User-supplied diacritics and Arabic dialects are left untouched. |
 
 ## Generate audio
 
