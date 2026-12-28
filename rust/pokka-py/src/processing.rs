@@ -103,6 +103,18 @@ fn trim_chunk_silence<'py>(
 }
 
 #[pyfunction]
+fn vad_pack_voice<'py>(
+    py: Python<'py>,
+    pcm: PyReadonlyArray1<'py, f32>,
+    max_samples: usize,
+) -> PyResult<Bound<'py, PyArray1<f32>>> {
+    Ok(PyArray1::from_vec(
+        py,
+        frontend::vad_pack_voice(pcm.as_slice()?, max_samples),
+    ))
+}
+
+#[pyfunction]
 #[pyo3(signature=(pcm,fade_samples,*,start_only=false))]
 fn fade<'py>(
     py: Python<'py>,
@@ -160,6 +172,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(split_text_for_tts, m)?)?;
     m.add_function(wrap_pyfunction!(detect_language, m)?)?;
     m.add_function(wrap_pyfunction!(trim_chunk_silence, m)?)?;
+    m.add_function(wrap_pyfunction!(vad_pack_voice, m)?)?;
     m.add_function(wrap_pyfunction!(fade, m)?)?;
     m.add_function(wrap_pyfunction!(short_chunk_silence_samples, m)?)?;
     m.add_function(wrap_pyfunction!(default_chunk_max_steps, m)?)?;

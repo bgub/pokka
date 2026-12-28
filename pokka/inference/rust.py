@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from pokka._native import PokkaEngine
+from pokka._native import PokkaEngine, vad_pack_voice
 from pokka.inference.synthesis import TextSynthesis
 from pokka.inference.voices import read_voice_tensor
 
@@ -18,10 +18,14 @@ class RustModel(TextSynthesis):
             str(directory), load_frontend=False, backend=backend, q8_flow=backend == "cpu"
         )
 
-    def encode_voice(self, wav, max_seconds=5.0):
-        samples = np.asarray(wav, dtype=np.float32)
+    def encode_voice(self, wav, max_seconds=10.0, *, trim_silence: bool = True):
+        samples = np.ascontiguousarray(wav, dtype=np.float32)
         if max_seconds is not None:
-            samples = samples[: round(max_seconds * 24000)]
+            max_samples = round(max_seconds * 24000)
+            if trim_silence:
+                samples = vad_pack_voice(samples, max_samples)
+            else:
+                samples = samples[:max_samples]
         return self.engine.encode_voice(samples)
 
     @staticmethod

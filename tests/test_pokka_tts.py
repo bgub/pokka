@@ -57,3 +57,23 @@ def test_pokka_tts_encode_voice() -> None:
     assert v_lat.ndim == 2 and v_lat.shape[1] == 32
     assert v_lat.shape[0] > 10
     assert np.isfinite(v_lat).all()
+
+
+def test_pokka_tts_from_pretrained_ar_diacritizer() -> None:
+    bundle = Path("outputs/hf-release-pokka-1.0/pokka-mini-q8")
+    if not bundle.exists():
+        pytest.skip("Local Pokka Mini bundle not present")
+
+    calls: list[str] = []
+
+    def diacritize(text: str) -> str:
+        calls.append(text)
+        return "السَّلَامُ"
+
+    tts = PokkaTTS.from_pretrained(bundle, backend="cpu", ar_diacritizer=diacritize)
+    ids = tts.frontend.encode("ar", "السلام")
+    assert calls == ["السلام"]
+    assert ids[:2] == [
+        tts.frontend.lang_token_ids["ar"],
+        tts.frontend.variety_token_ids["ar-MSA"],
+    ]

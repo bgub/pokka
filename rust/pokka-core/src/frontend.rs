@@ -1297,6 +1297,11 @@ impl PokkaFrontend {
         } else {
             language
         };
+        let variety = if lang == "ar" && variety.is_none() {
+            Some("ar-MSA")
+        } else {
+            variety
+        };
         let mut ids = Vec::new();
         if let Some(lid) = self.tokenizer.token_to_id(&format!("<|lang:{lang}|>")) {
             ids.push(lid);
@@ -1498,6 +1503,97 @@ pub fn trim_chunk_silence(pcm: &[f32]) -> Vec<f32> {
     pcm[start..end].to_vec()
 }
 
+/// VAD-trim dead air and long internal pauses from a 24 kHz reference clip, packing up to
+/// `max_samples` of active speech with smooth 10 ms crossfades between retained segments.
+/// Short clips (`<= 0.5 s`) and all-silent inputs are returned verbatim (capped to `max_samples`).
+pub fn vad_pack_voice(pcm: &[f32], max_samples: usize) -> Vec<f32> {
+    const WIN: usize = 600; // 25 ms at 24 kHz
+    const HOP: usize = 240; // 10 ms at 24 kHz
+    const MIN_VAD_SAMPLES: usize = 12_000; // 0.5 s
+    const PAD_FRAMES: usize = 12; // 120 ms cushion around active speech
+    const FADE_SAMPLES: usize = 240; // 10 ms crossfade between segments
+
+    if pcm.is_empty() || max_samples == 0 {
+        return Vec::new();
+    }
+    if pcm.len() <= MIN_VAD_SAMPLES || pcm.len() <= WIN {
+        return pcm[..pcm.len().min(max_samples)].to_vec();
+    }
+
+    let n_frames = 1 + (pcm.len() - WIN) / HOP;
+    let mut rms = Vec::with_capacity(n_frames);
+    for f in 0..n_frames {
+        let sl = &pcm[f * HOP..f * HOP + WIN];
+        let mut s = 0.0f32;
+        for &x in sl {
+            s += x * x;
+        }
+        rms.push((s / WIN as f32).sqrt());
+    }
+
+    let mut sorted = rms.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let p95 = sorted[((n_frames - 1) * 95) / 100];
+    let thr = 0.008f32.max(0.08 * p95);
+
+    let mut keep = vec![false; n_frames];
+    let mut any_active = false;
+    for (f, &r) in rms.iter().enumerate() {
+        if r > thr {
+            any_active = true;
+            let lo = f.saturating_sub(PAD_FRAMES);
+            let hi = (f + PAD_FRAMES + 1).min(n_frames);
+            for slot in &mut keep[lo..hi] {
+                *slot = true;
+            }
+        }
+    }
+    if !any_active {
+        return pcm[..pcm.len().min(max_samples)].to_vec();
+    }
+
+    let mut out: Vec<f32> = Vec::with_capacity(pcm.len().min(max_samples));
+    let mut i = 0;
+    while i < n_frames && out.len() < max_samples {
+        if !keep[i] {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < n_frames && keep[j] {
+            j += 1;
+        }
+        let s0 = i * HOP;
+        let s1 = ((j - 1) * HOP + WIN).min(pcm.len());
+        let seg = &pcm[s0..s1];
+        if out.is_empty() {
+            let take = seg.len().min(max_samples);
+            out.extend_from_slice(&seg[..take]);
+        } else {
+            let fade = FADE_SAMPLES.min(out.len()).min(seg.len());
+            if fade > 1 {
+                let base = out.len() - fade;
+                for k in 0..fade {
+                    let w = k as f32 / (fade - 1) as f32;
+                    out[base + k] = out[base + k] * (1.0 - w) + seg[k] * w;
+                }
+                let rem = max_samples.saturating_sub(out.len());
+                let take = (seg.len() - fade).min(rem);
+                out.extend_from_slice(&seg[fade..fade + take]);
+            } else {
+                let rem = max_samples.saturating_sub(out.len());
+                let take = seg.len().min(rem);
+                out.extend_from_slice(&seg[..take]);
+            }
+        }
+        i = j;
+    }
+    if out.is_empty() {
+        return pcm[..pcm.len().min(max_samples)].to_vec();
+    }
+    out
+}
+
 /// Zero-latency streaming silence trimmer for a single synthesized chunk.
 /// Drops leading dead air (keeping a 30 ms onset cushion) and holds only trailing silence
 /// until either speech resumes (flushed verbatim) or the chunk ends (trimmed to 50 ms + fade-out).
@@ -1628,15 +1724,14 @@ impl StreamSilenceTrimmer {
 /// standalone short single-clause utterances when EOS fails to fire.
 pub const SHORT_CHUNK_SILENCE_SAMPLES: usize = 9_600;
 
-/// Returns `true` when a chunk is a short, single-clause utterance (no internal
-/// clause/sentence pause punctuation) where a long post-speech silence indicates
-/// a missed EOS rather than a natural mid-sentence pause.
-pub fn is_short_single_clause(text: &str, token_count: usize) -> bool {
-    if token_count == 0 || token_count > 16 {
-        return false;
-    }
+/// Trailing silence duration (900 ms at 24 kHz) that stops post-sentence
+/// silence-then-babble run-ons on longer single-clause utterances with no
+/// internal clause or sentence punctuation.
+pub const SINGLE_CLAUSE_SILENCE_SAMPLES: usize = 21_600;
+
+fn is_single_clause_text(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 24 {
+    if trimmed.is_empty() {
         return false;
     }
     let body = trimmed.trim_end_matches(|c: char| {
@@ -1676,10 +1771,34 @@ pub fn is_short_single_clause(text: &str, token_count: usize) -> bool {
     })
 }
 
+/// Returns `true` when a chunk is a short, single-clause utterance (no internal
+/// clause/sentence pause punctuation) where a long post-speech silence indicates
+/// a missed EOS rather than a natural mid-sentence pause.
+pub fn is_short_single_clause(text: &str, token_count: usize) -> bool {
+    if token_count == 0 || token_count > 16 {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 24 {
+        return false;
+    }
+    is_single_clause_text(trimmed)
+}
+
 /// Returns the trailing-silence stop threshold (in 24 kHz samples) for a chunk,
-/// or `None` for multi-clause / longer chunks where natural pauses can exceed 400 ms.
+/// or `None` for multi-clause / multi-sentence chunks where natural pauses can be long.
+///
+/// - Short single-clause chunks (`<= 24` chars and `<= 16` tokens): `400 ms`
+/// - Longer single-clause chunks (no internal punctuation): `900 ms`
 pub fn short_chunk_silence_samples(text: &str, token_count: usize) -> Option<usize> {
-    is_short_single_clause(text, token_count).then_some(SHORT_CHUNK_SILENCE_SAMPLES)
+    if token_count == 0 || !is_single_clause_text(text) {
+        return None;
+    }
+    if is_short_single_clause(text, token_count) {
+        Some(SHORT_CHUNK_SILENCE_SAMPLES)
+    } else {
+        Some(SINGLE_CLAUSE_SILENCE_SAMPLES)
+    }
 }
 
 /// Default per-chunk `max_steps` scaled by post-normalization token count (80 ms/step).
@@ -1818,6 +1937,18 @@ mod short_stop_tests {
         assert!(!is_short_single_clause("Dr. Smith.", 8));
         assert!(!is_short_single_clause("One. Two.", 8));
         assert!(!is_short_single_clause("Longer single clause sentence", 17));
+        assert_eq!(
+            short_chunk_silence_samples("Abri o protocolo de abdome total.", 22),
+            Some(SINGLE_CLAUSE_SILENCE_SAMPLES)
+        );
+        assert_eq!(
+            short_chunk_silence_samples("Tarefa concluída. Próxima: rim esquerdo.", 25),
+            None
+        );
+        assert_eq!(
+            short_chunk_silence_samples("Bonjour.", 7),
+            Some(SHORT_CHUNK_SILENCE_SAMPLES)
+        );
     }
 
     #[test]

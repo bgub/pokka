@@ -402,7 +402,11 @@ def test_arabic_msa_vs_dialects_and_dropout(fe: PokkaV5Frontend):
     ids_stripped = fe.encode("ar", gold_msa, variety="ar-MSA", ar_strip_prob=1.0)
     assert fe.tokenizer.decode(ids_stripped[2:]) == strip_arabic_diacritics(gold_msa)
 
-    # Optional CATT hook runs ONLY on unvocalized ar-MSA, NEVER on dialects!
+    # Plain lang="ar" with variety=None defaults to ar-MSA in both Python and Rust
+    ids_default = fe.encode("ar", gold_msa)
+    assert ids_default == ids_msa
+
+    # Optional CATT hook runs ONLY on unvocalized ar-MSA (incl. default variety=None), NEVER on dialects!
     catt_mock = Mock(return_value="السَّلَامُ")
     fe_catt = PokkaV5Frontend(
         C.V5_TOKENIZER_PATH,
@@ -412,6 +416,16 @@ def test_arabic_msa_vs_dialects_and_dropout(fe: PokkaV5Frontend):
     )
     fe_catt.encode("ar", "السلام", variety="ar-MSA")
     catt_mock.assert_called_once_with("السلام")
+
+    catt_mock.reset_mock()
+    ids_default_catt = fe_catt.encode("ar", "السلام")
+    catt_mock.assert_called_once_with("السلام")
+    assert ids_default_catt[:2] == [fe.lang_token_ids["ar"], fe.variety_token_ids["ar-MSA"]]
+
+    # User-supplied diacritics pass through untouched
+    catt_mock.reset_mock()
+    fe_catt.encode("ar", gold_msa)
+    catt_mock.assert_not_called()
 
     catt_mock.reset_mock()
     for dial in ("ar-EG", "ar-LEV", "ar-GLF", "ar-MAG"):

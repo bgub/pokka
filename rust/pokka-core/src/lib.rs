@@ -174,21 +174,28 @@ pub mod chunking {
             tags: raw_intone_tags(),
             ..intone::Options::default()
         };
-        let cfg = intone::ChunkConfig {
-            max_chars: max,
-            min_chars: if !by_sentence {
-                Some(vec![max])
-            } else if min > 0 {
-                Some(vec![min])
-            } else {
-                None
-            },
-            abbreviations: Vec::new(),
-        };
+        // Keep chunk 0 short (`min`) for fast streaming TTFA, then merge subsequent sentences
+        // within each paragraph up to `merge_min..max` for smoother long-form prosody & speaker consistency.
+        let merge_min = 210usize.min(max).max(min);
 
         let mut chunks: Vec<(String, bool)> = Vec::new();
         for para in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
-            let mut line_chunks = match intone::chunk_with(para, cfg.clone(), &opts, |s| {
+            let cfg = intone::ChunkConfig {
+                max_chars: max,
+                min_chars: if !by_sentence {
+                    Some(vec![max])
+                } else if min > 0 {
+                    if chunks.is_empty() {
+                        Some(vec![min, merge_min])
+                    } else {
+                        Some(vec![merge_min])
+                    }
+                } else {
+                    None
+                },
+                abbreviations: Vec::new(),
+            };
+            let mut line_chunks = match intone::chunk_with(para, cfg, &opts, |s| {
                 count(s).map_err(SplitErr::Count)
             }) {
                 Ok(c) => c,
@@ -305,7 +312,7 @@ pub mod normalizer {
 pub use config::BundleConfig;
 pub use frontend::{
     apply_edge_fade, default_chunk_max_steps, is_short_single_clause, short_chunk_silence_samples,
-    trim_chunk_silence, PokkaFrontend, SilenceStopMonitor, StreamSilenceTrimmer,
+    trim_chunk_silence, vad_pack_voice, PokkaFrontend, SilenceStopMonitor, StreamSilenceTrimmer,
     SHORT_CHUNK_SILENCE_SAMPLES,
 };
 pub use model::{GenParams, GenStats, PokkaModel};

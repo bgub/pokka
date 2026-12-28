@@ -79,6 +79,48 @@ def test_native_audio_processing():
     assert faded[0] == faded[-1] == 0 and faded[120] == speech[120]
     assert speech[0] == 0.2
 
+    # VAD voice packing: strips long dead air, packs active speech up to max_samples,
+    # leaves short (<=0.5s) and silent clips untouched.
+    sr = 24000
+    seg = np.full(int(0.8 * sr), 0.15, dtype=np.float32)
+    dead = np.zeros(int(1.2 * sr), dtype=np.float32)
+    raw = np.concatenate([dead, seg, dead, seg, dead])
+    packed = _native.vad_pack_voice(raw, int(10.0 * sr))
+    assert int(1.6 * sr) <= len(packed) <= int(2.2 * sr)
+    capped = _native.vad_pack_voice(raw, int(1.0 * sr))
+    assert len(capped) == int(1.0 * sr)
+    short = np.full(1921, 0.1, dtype=np.float32)
+    np.testing.assert_array_equal(_native.vad_pack_voice(short, int(10.0 * sr)), short)
+    all_quiet = np.zeros(sr, dtype=np.float32)
+    np.testing.assert_array_equal(_native.vad_pack_voice(all_quiet, sr), all_quiet)
+
+
+def test_chunk_merge_after_first_sentence():
+    def enc(s: str) -> list[int]:
+        return [1] * (len(s.split()) * 4 + 2)
+
+    text = (
+        "First sentence stays short for fast time to first audio. "
+        "Second sentence continues the same thought smoothly. "
+        "Third sentence merges with the second inside the paragraph.\n"
+        "Paragraph two sentence one starts cleanly. "
+        "Paragraph two sentence two merges right into it."
+    )
+    chunks = split_text_for_tts(text, enc, max_tokens=280, min_tokens_per_chunk=25)
+    assert chunks == [
+        ("First sentence stays short for fast time to first audio.", False),
+        (
+            "Second sentence continues the same thought smoothly. "
+            "Third sentence merges with the second inside the paragraph.",
+            True,
+        ),
+        (
+            "Paragraph two sentence one starts cleanly. "
+            "Paragraph two sentence two merges right into it.",
+            False,
+        ),
+    ]
+
 
 def test_backend_validation_before_download():
     with pytest.raises(ValueError, match="backend"):
@@ -119,6 +161,10 @@ def test_normalization_unicode_and_code_switching(frontend):
     assert _native.normalize_text("٣٠%", "ar") == "ثلاثون بالمئة"
     assert _native.normalize_text("३०%", "hi") == "तीस प्रतिशत"
     assert _native.normalize_text("٣٠%", "el") == "٣٠%"
+    assert (
+        _native.normalize_text("Celebramos el 15.º aniversario del proyecto.", "es")
+        == "Celebramos el décimo quinto aniversario del proyecto."
+    )
     assert (
         frontend.encode("ko", "서울 café ①！")
         == frontend.encode_batch("ko", ["서울 café ①！"], allow_overrides=True)[0]

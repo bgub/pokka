@@ -20,7 +20,7 @@ def _package_version() -> str:
     try:
         return importlib.metadata.version("pokka-tts")
     except importlib.metadata.PackageNotFoundError:
-        return "1.0.1"
+        return "1.1.0"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -60,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-v",
         "--voice",
         default=None,
-        help="Studio voice ID (e.g. en-gb-m), preset .safetensors path, or a 3-5s reference audio file to clone.",
+        help="Studio voice ID (e.g. en-gb-m), preset .safetensors path, or a 3-30s reference audio file to clone.",
     )
     p.add_argument(
         "-l",
@@ -94,8 +94,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--max-ref-seconds",
         type=float,
-        default=5.0,
-        help="Maximum seconds of reference audio to encode when cloning a voice (default: 5.0).",
+        default=10.0,
+        help="Maximum seconds of active reference speech to encode when cloning a voice (default: 10.0).",
     )
     p.add_argument(
         "--list-voices",

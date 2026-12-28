@@ -1118,6 +1118,8 @@ class PokkaV5Frontend:
             ]
         if language not in self.lang_token_ids or batch_size < 1:
             raise ValueError(f"Invalid language {language!r} or batch size {batch_size}")
+        if language == "ar" and variety is None:
+            variety = "ar-MSA"
         prefix = [self.lang_token_ids[language]]
         if variety is not None:
             if VARIETY_TO_LANG.get(variety) != language:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Literal
 
@@ -79,6 +79,7 @@ class PokkaTTS:
         backend: Literal["auto", "metal", "cuda", "wgpu", "cpu"] = "auto",
         revision: str | None = None,
         token: str | bool | None = None,
+        ar_diacritizer: Callable[[str], str] | None = None,
     ) -> PokkaTTS:
         """Load a Pokka bundle from a local directory or HuggingFace repo ID.
 
@@ -94,6 +95,10 @@ class PokkaTTS:
                 ``"cuda"``, ``"wgpu"``, or ``"cpu"`` to require a specific backend.
             revision: Optional HuggingFace git revision.
             token: Optional HuggingFace auth token (needed for private repos).
+            ar_diacritizer: Optional ``(str) -> str`` callback that adds Arabic diacritics
+                (tashkeel) to undiacritized ``ar-MSA`` text before tokenization. Existing
+                user-supplied diacritics and dialect varieties (``ar-EG``, ``ar-LEV``,
+                ``ar-GLF``, ``ar-MAG``) are left untouched.
         """
         if backend not in ("auto", "metal", "cuda", "wgpu", "cpu"):
             raise ValueError("backend must be 'auto', 'metal', 'cuda', 'wgpu' or 'cpu'")
@@ -102,9 +107,9 @@ class PokkaTTS:
         resolved_backend = model.engine.backend
         tokenizer = pkg_dir / "tokenizer-v5.json"
         if tokenizer.is_file() and (pkg_dir / "assets").is_dir():
-            frontend = PokkaV5Frontend(tokenizer_path=tokenizer)
+            frontend = PokkaV5Frontend(tokenizer_path=tokenizer, ar_diacritizer=ar_diacritizer)
         else:
-            frontend = PokkaV5Frontend()
+            frontend = PokkaV5Frontend(ar_diacritizer=ar_diacritizer)
         frontend.prepare_native()
         return cls(model=model, frontend=frontend, backend=resolved_backend)
 
@@ -124,16 +129,19 @@ class PokkaTTS:
     def encode_voice(
         self,
         wav_24k: np.ndarray | str | Path,
-        max_seconds: float = 5.0,
+        max_seconds: float = 10.0,
         *,
         sample_rate: int = 24000,
+        trim_silence: bool = True,
     ) -> np.ndarray:
         """Encode a reference audio clip (array or file path) into a Pokka voice latent.
 
         Args:
             wav_24k: Mono/stereo float waveform or path to an audio file.
-            max_seconds: Maximum duration (seconds) to encode (default 5.0).
+            max_seconds: Maximum duration (seconds) of active speech to encode (default 10.0).
             sample_rate: Sample rate of ``wav_24k`` when passing a NumPy array (default 24000).
+            trim_silence: VAD-trim dead air and long pauses before encoding, allowing longer
+                uploads (up to 30 s) to pack the cleanest ``max_seconds`` of speech (default True).
         """
         if not np.isfinite(max_seconds) or max_seconds <= 0:
             raise ValueError("max_seconds must be positive and finite")
@@ -150,7 +158,8 @@ class PokkaTTS:
         if wav.ndim > 1:
             wav = wav.mean(axis=-1)
 
-        max_in = round((max_seconds + 0.25) * sr)
+        in_seconds = max(30.0, max_seconds * 3.0) if trim_silence else (max_seconds + 0.25)
+        max_in = round(in_seconds * sr)
         if len(wav) > max_in:
             wav = wav[:max_in]
 
@@ -159,7 +168,7 @@ class PokkaTTS:
 
             wav = resample_poly(wav, self.SAMPLE_RATE, sr).astype(np.float32)
 
-        return self.model.encode_voice(wav, max_seconds=max_seconds)
+        return self.model.encode_voice(wav, max_seconds=max_seconds, trim_silence=trim_silence)
 
     def _resolve_voice(
         self,
