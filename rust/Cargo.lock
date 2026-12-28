@@ -397,9 +397,9 @@ dependencies = [
 
 [[package]]
 name = "intone"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "157ced67a0c0af18fc688b4b4c76cbcfd61fca1e98efb06335691bb65caa8144"
+checksum = "e6846af2519d25fc1147f7faab0a2ceff0cee782c607efd3962824567ff28d63"
 dependencies = [
  "flate2",
  "regex",
@@ -722,7 +722,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pokka-cli"
-version = "1.0.8"
+version = "1.1.0"
 dependencies = [
  "pokka-core",
  "serde_json",
@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "pokka-core"
-version = "1.0.8"
+version = "1.1.0"
 dependencies = [
  "bytemuck",
  "flate2",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "pokka-py"
-version = "1.0.8"
+version = "1.1.0"
 dependencies = [
  "numpy",
  "pokka-core",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "pokka-wasm"
-version = "1.0.8"
+version = "1.1.0"
 dependencies = [
  "js-sys",
  "pokka-core",
