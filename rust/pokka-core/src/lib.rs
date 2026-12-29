@@ -1,3 +1,6 @@
+pub mod align;
+pub mod audio;
+pub mod bpe;
 pub mod config;
 pub mod flow;
 pub mod frontend;
@@ -6,6 +9,8 @@ pub mod model;
 pub mod ops;
 mod pool;
 mod readings;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod runtime;
 pub mod safetensors;
 mod sampling;
 pub mod transformer;
@@ -121,6 +126,7 @@ fn raw_intone_tags() -> intone::Tags {
 /// short-tail merging.
 pub mod chunking {
     use super::raw_intone_tags;
+    use crate::align::WordSpan;
 
     /// Recommended per-chunk token budget by language.
     /// Cantonese (`yue`) emits 3 phonetic tokens per character (onset + rime + tone)
@@ -158,14 +164,44 @@ pub mod chunking {
         !(is_cjk(a) && is_cjk(b))
     }
 
+    /// Part of a longer text, small enough to synthesize at once.
+    #[derive(Debug, Clone)]
+    pub struct Chunk {
+        pub text: String,
+        pub paragraph_end: bool,
+        /// Where the words of `text` are in the source text.
+        spans: Vec<intone::Span>,
+    }
+
+    impl Chunk {
+        /// Point words of this chunk's text at `source`, the text that was split.
+        pub fn words_in_source(&self, source: &str, words: &[WordSpan]) -> Vec<WordSpan> {
+            crate::align::words_in_source(source, &self.text, words, &self.spans)
+        }
+    }
+
     /// Split `text` into `(chunk, is_paragraph_end)` pairs bounded by `count(chunk) <= max`.
     pub fn split<E>(
         text: &str,
         max: usize,
         by_sentence: bool,
         min: usize,
-        mut count: impl FnMut(&str) -> Result<usize, E>,
+        count: impl FnMut(&str) -> Result<usize, E>,
     ) -> Result<Vec<(String, bool)>, E> {
+        let chunks = split_chunks(text, max, by_sentence, min, false, count)?;
+        Ok(chunks.into_iter().map(|c| (c.text, c.paragraph_end)).collect())
+    }
+
+    /// [`split`], keeping track of where words came from if `spans` is set. Only then can
+    /// [`Chunk::words_in_source`] find them.
+    pub fn split_chunks<E>(
+        text: &str,
+        max: usize,
+        by_sentence: bool,
+        min: usize,
+        spans: bool,
+        mut count: impl FnMut(&str) -> Result<usize, E>,
+    ) -> Result<Vec<Chunk>, E> {
         // Use `"fa"` with `expand: false` so `intone`'s internal Unicode cleanup preserves
         // ZWNJ/ZWJ joiners and leaves curly apostrophes untouched until per-language normalization.
         let opts = intone::Options {
@@ -178,7 +214,7 @@ pub mod chunking {
         // within each paragraph up to `merge_min..max` for smoother long-form prosody & speaker consistency.
         let merge_min = 210usize.min(max).max(min);
 
-        let mut chunks: Vec<(String, bool)> = Vec::new();
+        let mut chunks: Vec<Chunk> = Vec::new();
         for para in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
             let cfg = intone::ChunkConfig {
                 max_chars: max,
@@ -194,6 +230,7 @@ pub mod chunking {
                     None
                 },
                 abbreviations: Vec::new(),
+                spans,
             };
             let mut line_chunks = match intone::chunk_with(para, cfg, &opts, |s| {
                 count(s).map_err(SplitErr::Count)
@@ -206,7 +243,7 @@ pub mod chunking {
                 continue;
             }
             if let Some(last) = chunks.last_mut() {
-                last.1 = true;
+                last.paragraph_end = true;
             }
             if by_sentence && min > 0 && line_chunks.len() >= 2 {
                 let tail_len = count(&line_chunks.last().unwrap().text)?;
@@ -226,12 +263,29 @@ pub mod chunking {
                         line_chunks[prev_idx + 1].text
                     );
                     if count(&combined)? <= max {
-                        line_chunks.pop();
+                        let tail = line_chunks.pop().unwrap();
+                        let shift = combined.len() - tail.text.len();
                         line_chunks[prev_idx].text = combined;
+                        line_chunks[prev_idx].spans.extend(tail.spans.into_iter().map(|mut s| {
+                            s.norm_start += shift;
+                            s.norm_end += shift;
+                            s
+                        }));
                     }
                 }
             }
-            chunks.extend(line_chunks.into_iter().map(|c| (c.text, false)));
+            let para_start = para.as_ptr() as usize - text.as_ptr() as usize;
+            chunks.extend(line_chunks.into_iter().map(|mut c| {
+                for s in &mut c.spans {
+                    s.raw_start += para_start;
+                    s.raw_end += para_start;
+                }
+                Chunk {
+                    text: c.text,
+                    paragraph_end: false,
+                    spans: c.spans,
+                }
+            }));
         }
         Ok(chunks)
     }
@@ -272,6 +326,46 @@ pub mod normalizer {
         variety: Option<&str>,
         preserve_overrides: bool,
     ) -> String {
+        let mut opts = options(language, variety, preserve_overrides);
+        if let Ok(s) = intone::normalize(text, &opts) {
+            return s;
+        }
+        if opts.lang != language {
+            opts.lang = language.to_string();
+            if let Ok(s) = intone::normalize(text, &opts) {
+                return s;
+            }
+        }
+        clean_text(text, language)
+    }
+
+    /// [`normalize_text`] without overrides, plus the raw text each normalized word came from.
+    pub(crate) fn normalize_text_with_spans(
+        text: &str,
+        language: &str,
+        variety: Option<&str>,
+    ) -> intone::Normalized {
+        let mut opts = options(language, variety, false);
+        if let Ok(n) = intone::normalize_with_spans(text, &opts) {
+            return n;
+        }
+        if opts.lang != language {
+            opts.lang = language.to_string();
+            if let Ok(n) = intone::normalize_with_spans(text, &opts) {
+                return n;
+            }
+        }
+        // Same neutral cleanup as `clean_text` for languages Intone doesn't know.
+        let opts = intone::Options {
+            lang: "ru".to_string(),
+            expand: false,
+            tags: raw_intone_tags(),
+            ..intone::Options::default()
+        };
+        intone::normalize_with_spans(text, &opts).expect("\"ru\" is supported")
+    }
+
+    fn options(language: &str, variety: Option<&str>, preserve_overrides: bool) -> intone::Options {
         static PATTERNS: OnceLock<(Regex, Regex, Regex)> = OnceLock::new();
         let (re_reserved, re_en_fr_ov, re_cjk_ov) = PATTERNS.get_or_init(|| {
             (
@@ -292,35 +386,37 @@ pub mod normalizer {
             ("en", Some(v)) => v,
             _ => language,
         };
-        let mut opts = intone::Options {
+        intone::Options {
             lang: lang_tag.to_string(),
             tags: raw_intone_tags(),
             preserve_patterns,
             ..intone::Options::default()
-        };
-        match intone::normalize(text, &opts) {
-            Ok(s) => s,
-            Err(_) if lang_tag != language => {
-                opts.lang = language.to_string();
-                intone::normalize(text, &opts).unwrap_or_else(|_| clean_text(text, language))
-            }
-            Err(_) => clean_text(text, language),
         }
     }
 }
 
-pub use config::BundleConfig;
-pub use frontend::{
-    apply_edge_fade, default_chunk_max_steps, is_short_single_clause, short_chunk_silence_samples,
-    trim_chunk_silence, vad_pack_voice, PokkaFrontend, SilenceStopMonitor, StreamSilenceTrimmer,
-    SHORT_CHUNK_SILENCE_SAMPLES,
+pub use align::{LiveWordStream, WordSpan, WordTimestamp};
+pub use audio::{
+    apply_edge_fade, default_chunk_max_steps, filter_silence_stop, is_short_single_clause,
+    max_pause_samples, pause_samples, short_chunk_silence_samples, trim_chunk_silence,
+    trim_chunk_silence_with_cap, trim_chunk_silence_with_map,
+    trim_chunk_silence_with_map_and_cap, vad_pack_voice, ChunkAccumulator, SilenceStopMonitor,
+    SilenceTrimMap, StreamSilenceTrimmer, DEFAULT_FADE_SAMPLES, DEFAULT_MAX_PAUSE_SAMPLES,
+    DEFAULT_MAX_PAUSE_SECONDS, DEFAULT_PARAGRAPH_PAUSE_SAMPLES, DEFAULT_SENTENCE_PAUSE_SAMPLES,
+    SAMPLE_RATE, SHORT_CHUNK_SILENCE_SAMPLES,
 };
+pub use config::BundleConfig;
+pub use frontend::PokkaFrontend;
+pub use readings::Reading;
 pub use model::{GenParams, GenStats, PokkaModel};
+#[cfg(not(target_arch = "wasm32"))]
+pub use runtime::Runtime;
 #[cfg(any(feature = "wgpu-gpu", feature = "wgpu-web"))]
 pub use wgpu_backend::WgpuEngine;
 
 #[cfg(any(
-    all(feature = "wgpu-gpu", target_os = "macos", target_arch = "aarch64"),
+    feature = "wgpu-gpu",
+    feature = "wgpu-web",
     all(
         any(target_os = "linux", target_os = "windows"),
         any(target_arch = "x86_64", target_arch = "aarch64")

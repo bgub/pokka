@@ -10,599 +10,12 @@ use wgpu::util::DeviceExt;
 mod vocos;
 const BATCH: usize = 8;
 
-const WGSL_SHADERS: &str = r#"
-struct GemvParams {
-    in_dim: u32,
-    out_dim: u32,
-    n_groups: u32,
-    has_bias: u32,
-}
-
-@group(0) @binding(0) var<uniform> gp: GemvParams;
-@group(0) @binding(1) var<storage, read> x_in: array<f32>;
-@group(0) @binding(2) var<storage, read> w_packed: array<u32>;
-@group(0) @binding(3) var<storage, read> w_scales: array<f32>;
-@group(0) @binding(4) var<storage, read> w_qbiases: array<f32>;
-@group(0) @binding(5) var<storage, read> w_bias: array<f32>;
-@group(0) @binding(6) var<storage, read_write> y_out: array<f32>;
-
-var<workgroup> smem: array<f32, 64>;
-
-// 4 rows per workgroup, 16 threads per row (each thread processes 4 elements per 64-element group).
-@compute @workgroup_size(16, 4)
-fn q4_gemv(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    let row = wg.x * 4u + lid.y;
-    let tx = lid.x; // 0..16 -> 4 elements [4*tx .. 4*tx+3] within each 64-element group
-    let sm_idx = lid.y * 16u + tx;
-    var acc: f32 = 0.0;
-    if (row < gp.out_dim) {
-        let ng = gp.n_groups;
-        let row_words = ng * 8u;
-        let word_in_grp = tx >> 1u;      // 0..8
-        let half_shift = (tx & 1u) * 16u; // 0 or 16
-        let w_row_base = row * row_words;
-        let s_row_base = row * ng;
-        for (var g: u32 = 0u; g < ng; g = g + 1u) {
-            let word = w_packed[w_row_base + g * 8u + word_in_grp] >> half_shift;
-            let sc = w_scales[s_row_base + g];
-            let qb = w_qbiases[s_row_base + g];
-            let xb = g * 64u + tx * 4u;
-            let q0 = f32(word & 0xFu);
-            let q1 = f32((word >> 4u) & 0xFu);
-            let q2 = f32((word >> 8u) & 0xFu);
-            let q3 = f32((word >> 12u) & 0xFu);
-            acc = fma(fma(q0, sc, qb), x_in[xb], acc);
-            acc = fma(fma(q1, sc, qb), x_in[xb + 1u], acc);
-            acc = fma(fma(q2, sc, qb), x_in[xb + 2u], acc);
-            acc = fma(fma(q3, sc, qb), x_in[xb + 3u], acc);
-        }
-    }
-    smem[sm_idx] = acc;
-    workgroupBarrier();
-    if (tx < 8u) { smem[sm_idx] = smem[sm_idx] + smem[sm_idx + 8u]; }
-    workgroupBarrier();
-    if (tx < 4u) { smem[sm_idx] = smem[sm_idx] + smem[sm_idx + 4u]; }
-    workgroupBarrier();
-    if (tx < 2u) { smem[sm_idx] = smem[sm_idx] + smem[sm_idx + 2u]; }
-    workgroupBarrier();
-    if (tx == 0u && row < gp.out_dim) {
-        var res = smem[sm_idx] + smem[sm_idx + 1u];
-        if (gp.has_bias != 0u) { res = res + w_bias[row]; }
-        y_out[row] = res;
-    }
-}
-
-// 4 rows per workgroup, 16 threads per row (each thread reads ONE coalesced u32 = 4 u8s per group).
-@compute @workgroup_size(16, 4)
-fn q8_gemv(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    let row = wg.x * 4u + lid.y;
-    let tx = lid.x; // 0..16 -> 1 u32 = 4 bytes = 4 elements per 64-element group
-    let sm_idx = lid.y * 16u + tx;
-    var acc: f32 = 0.0;
-    if (row < gp.out_dim) {
-        let ng = gp.n_groups;
-        let row_words = ng * 16u;
-        let w_row_base = row * row_words;
-        let s_row_base = row * ng;
-        for (var g: u32 = 0u; g < ng; g = g + 1u) {
-            let word = w_packed[w_row_base + g * 16u + tx];
-            let sc = w_scales[s_row_base + g];
-            let qb = w_qbiases[s_row_base + g];
-            let xb = g * 64u + tx * 4u;
-            let q0 = f32(word & 0xFFu);
-            let q1 = f32((word >> 8u) & 0xFFu);
-            let q2 = f32((word >> 16u) & 0xFFu);
-            let q3 = f32((word >> 24u) & 0xFFu);
-            acc = fma(fma(q0, sc, qb), x_in[xb], acc);
-            acc = fma(fma(q1, sc, qb), x_in[xb + 1u], acc);
-            acc = fma(fma(q2, sc, qb), x_in[xb + 2u], acc);
-            acc = fma(fma(q3, sc, qb), x_in[xb + 3u], acc);
-        }
-    }
-    smem[sm_idx] = acc;
-    workgroupBarrier();
-    if (tx < 8u) { smem[sm_idx] = smem[sm_idx] + smem[sm_idx + 8u]; }
-    workgroupBarrier();
-    if (tx < 4u) { smem[sm_idx] = smem[sm_idx] + smem[sm_idx + 4u]; }
-    workgroupBarrier();
-    if (tx < 2u) { smem[sm_idx] = smem[sm_idx] + smem[sm_idx + 2u]; }
-    workgroupBarrier();
-    if (tx == 0u && row < gp.out_dim) {
-        var res = smem[sm_idx] + smem[sm_idx + 1u];
-        if (gp.has_bias != 0u) { res = res + w_bias[row]; }
-        y_out[row] = res;
-    }
-}
-
-@compute @workgroup_size(64)
-fn f32_gemv(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    let row = wg.x;
-    if (row >= gp.out_dim) { return; }
-    let tid = lid.x;
-    let in_dim = gp.in_dim;
-    var acc: f32 = 0.0;
-    let row_base = row * in_dim;
-    var i: u32 = tid;
-    while (i < in_dim) {
-        // w_scales holds dense f32 weights for f32_gemv
-        acc = fma(w_scales[row_base + i], x_in[i], acc);
-        i = i + 64u;
-    }
-    smem[tid] = acc;
-    workgroupBarrier();
-    if (tid < 32u) { smem[tid] = smem[tid] + smem[tid + 32u]; }
-    workgroupBarrier();
-    if (tid < 16u) { smem[tid] = smem[tid] + smem[tid + 16u]; }
-    workgroupBarrier();
-    if (tid < 8u) { smem[tid] = smem[tid] + smem[tid + 8u]; }
-    workgroupBarrier();
-    if (tid < 4u) { smem[tid] = smem[tid] + smem[tid + 4u]; }
-    workgroupBarrier();
-    if (tid < 2u) { smem[tid] = smem[tid] + smem[tid + 2u]; }
-    workgroupBarrier();
-    if (tid == 0u) {
-        var res = smem[0] + smem[1];
-        if (gp.has_bias != 0u) { res = res + w_bias[row]; }
-        y_out[row] = res;
-    }
-}
-"#;
-
-const WGSL_ELEM_SHADERS: &str = r#"
-struct NormParams {
-    dim: u32,
-    eps: f32,
-    pad0: u32,
-    pad1: u32,
-}
-
-@group(0) @binding(0) var<uniform> np: NormParams;
-@group(0) @binding(1) var<storage, read> src: array<f32>;
-@group(0) @binding(2) var<storage, read> weight: array<f32>;
-@group(0) @binding(3) var<storage, read_write> dst: array<f32>;
-
-var<workgroup> nsmem: array<f32, 64>;
-
-@compute @workgroup_size(64)
-fn rms_norm_op(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let tid = lid.x;
-    let dim = np.dim;
-    var ss: f32 = 0.0;
-    var i: u32 = tid;
-    while (i < dim) {
-        let v = src[wg.y * dim + i];
-        ss = fma(v, v, ss);
-        i = i + 64u;
-    }
-    nsmem[tid] = ss;
-    workgroupBarrier();
-    if (tid < 32u) { nsmem[tid] = nsmem[tid] + nsmem[tid + 32u]; }
-    workgroupBarrier();
-    if (tid < 16u) { nsmem[tid] = nsmem[tid] + nsmem[tid + 16u]; }
-    workgroupBarrier();
-    if (tid < 8u) { nsmem[tid] = nsmem[tid] + nsmem[tid + 8u]; }
-    workgroupBarrier();
-    if (tid < 4u) { nsmem[tid] = nsmem[tid] + nsmem[tid + 4u]; }
-    workgroupBarrier();
-    if (tid < 2u) { nsmem[tid] = nsmem[tid] + nsmem[tid + 2u]; }
-    workgroupBarrier();
-    let inv = inverseSqrt((nsmem[0] + nsmem[1]) / f32(dim) + np.eps);
-    i = tid;
-    while (i < dim) {
-        dst[wg.y * dim + i] = src[wg.y * dim + i] * inv * weight[i];
-        i = i + 64u;
-    }
-}
-
-@compute @workgroup_size(64)
-fn swiglu_op(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-) {
-    let i = gid.x;
-    let ff = np.dim;
-    if (i >= ff) { return; }
-    let g = src[gid.y * 2u * ff + i];
-    let u = src[gid.y * 2u * ff + ff + i];
-    dst[gid.y * ff + i] = (g / (1.0 + exp(-g))) * u;
-}
-
-@compute @workgroup_size(64)
-fn add_silu_op(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i >= np.dim) { return; }
-    let v = src[i] + weight[i];
-    dst[i] = v / (1.0 + exp(-v));
-}
-
-@compute @workgroup_size(64)
-fn add_vec_op(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i >= np.dim) { return; }
-    dst[i] = src[i] + weight[i];
-}
-
-@compute @workgroup_size(64)
-fn residual(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x < np.dim) {
-        let i = id.y * np.dim + id.x;
-        dst[i] += src[i];
-    }
-}
-"#;
-
-const WGSL_RMS_FUSED_SHADER: &str = r#"
-struct NormParams {
-    dim: u32,
-    eps: f32,
-    pad0: u32,
-    pad1: u32,
-}
-@group(0) @binding(0) var<uniform> np: NormParams;
-@group(0) @binding(1) var<storage, read> delta: array<f32>;
-@group(0) @binding(2) var<storage, read> post_w: array<f32>;
-@group(0) @binding(3) var<storage, read> next_w: array<f32>;
-@group(0) @binding(4) var<storage, read_write> x_buf: array<f32>;
-@group(0) @binding(5) var<storage, read_write> norm_out: array<f32>;
-
-var<workgroup> smem1: array<f32, 64>;
-var<workgroup> smem2: array<f32, 64>;
-
-@compute @workgroup_size(64)
-fn rms_post_pre(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let tid = lid.x;
-    let dim = np.dim;
-    let base = wg.y * dim;
-    var ss1: f32 = 0.0;
-    var i: u32 = tid;
-    while (i < dim) {
-        let v = delta[base + i];
-        ss1 = fma(v, v, ss1);
-        i = i + 64u;
-    }
-    smem1[tid] = ss1;
-    workgroupBarrier();
-    if (tid < 32u) { smem1[tid] = smem1[tid] + smem1[tid + 32u]; }
-    workgroupBarrier();
-    if (tid < 16u) { smem1[tid] = smem1[tid] + smem1[tid + 16u]; }
-    workgroupBarrier();
-    if (tid < 8u) { smem1[tid] = smem1[tid] + smem1[tid + 8u]; }
-    workgroupBarrier();
-    if (tid < 4u) { smem1[tid] = smem1[tid] + smem1[tid + 4u]; }
-    workgroupBarrier();
-    if (tid < 2u) { smem1[tid] = smem1[tid] + smem1[tid + 2u]; }
-    workgroupBarrier();
-    let inv1 = inverseSqrt((smem1[0] + smem1[1]) / f32(dim) + np.eps);
-
-    var ss2: f32 = 0.0;
-    i = tid;
-    while (i < dim) {
-        let a = x_buf[base + i] + delta[base + i] * inv1 * post_w[i];
-        x_buf[base + i] = a;
-        ss2 = fma(a, a, ss2);
-        i = i + 64u;
-    }
-    smem2[tid] = ss2;
-    workgroupBarrier();
-    if (tid < 32u) { smem2[tid] = smem2[tid] + smem2[tid + 32u]; }
-    workgroupBarrier();
-    if (tid < 16u) { smem2[tid] = smem2[tid] + smem2[tid + 16u]; }
-    workgroupBarrier();
-    if (tid < 8u) { smem2[tid] = smem2[tid] + smem2[tid + 8u]; }
-    workgroupBarrier();
-    if (tid < 4u) { smem2[tid] = smem2[tid] + smem2[tid + 4u]; }
-    workgroupBarrier();
-    if (tid < 2u) { smem2[tid] = smem2[tid] + smem2[tid + 2u]; }
-    workgroupBarrier();
-    let inv2 = inverseSqrt((smem2[0] + smem2[1]) / f32(dim) + np.eps);
-
-    i = tid;
-    while (i < dim) {
-        norm_out[base + i] = x_buf[base + i] * inv2 * next_w[i];
-        i = i + 64u;
-    }
-}
-"#;
-
-const WGSL_ATTN_SHADERS: &str = r#"
-struct AttnParams {
-    d_model: u32,
-    num_heads: u32,
-    num_kv_heads: u32,
-    head_dim: u32,
-    rope_dims: u32,
-    capacity: u32,
-    flags: u32, // bit0=gated, bit1=has_qk_norm, bit2=has_v_res, bit3=return_v0
-    scale: f32,
-}
-
-@group(0) @binding(0) var<uniform> ap: AttnParams;
-@group(0) @binding(1) var<storage, read> proj_buf: array<f32>;
-@group(0) @binding(2) var<storage, read> q_norm_w: array<f32>;
-@group(0) @binding(3) var<storage, read> k_norm_w: array<f32>;
-@group(0) @binding(4) var<storage, read> v_res_lam: array<f32>;
-@group(0) @binding(5) var<storage, read_write> v0_buf: array<f32>;
-@group(0) @binding(6) var<storage, read_write> k_cache: array<f32>;
-@group(0) @binding(7) var<storage, read_write> v_cache: array<f32>;
-@group(0) @binding(8) var<storage, read_write> attn_out: array<f32>;
-
-// xy = causal position and prefix length (zero during decoding)
-@group(0) @binding(9) var<uniform> pos: vec2u;
-var<workgroup> scores: array<f32, 2048>;
-var<workgroup> parts: array<vec2f, 256>;
-var<workgroup> asmem: array<f32, 64>;
-var<workgroup> kv_tmp: array<f32, 64>;
-
-@compute @workgroup_size(64)
-fn kv_update(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    let kh = wg.x;
-    if (kh >= ap.num_kv_heads) { return; }
-    let d = lid.x; // assumes head_dim == 64
-    let kv_dim = ap.num_kv_heads * ap.head_dim;
-    let gated = (ap.flags & 1u) != 0u;
-    let has_qk = (ap.flags & 2u) != 0u;
-    let has_vres = (ap.flags & 4u) != 0u;
-    let ret_v0 = (ap.flags & 8u) != 0u;
-    let width = select(ap.d_model, 2u * ap.d_model, gated);
-    let kv_off = width + wg.y * (width + 2u * kv_dim);
-
-    // 1. K: load, RMSNorm, partial RoPE, store into k_cache[kh, slot, d]
-    let k_raw = proj_buf[kv_off + kh * 64u + d];
-    var k_val = k_raw;
-    if (has_qk) {
-        asmem[d] = k_raw * k_raw;
-        workgroupBarrier();
-        if (d < 32u) { asmem[d] = asmem[d] + asmem[d + 32u]; }
-        workgroupBarrier();
-        if (d < 16u) { asmem[d] = asmem[d] + asmem[d + 16u]; }
-        workgroupBarrier();
-        if (d < 8u) { asmem[d] = asmem[d] + asmem[d + 8u]; }
-        workgroupBarrier();
-        if (d < 4u) { asmem[d] = asmem[d] + asmem[d + 4u]; }
-        workgroupBarrier();
-        if (d < 2u) { asmem[d] = asmem[d] + asmem[d + 2u]; }
-        workgroupBarrier();
-        let inv = inverseSqrt((asmem[0] + asmem[1]) / 64.0 + 1e-6);
-        k_val = k_raw * inv * k_norm_w[d];
-    }
-    kv_tmp[d] = k_val;
-    workgroupBarrier();
-    var k_rot = k_val;
-    if (d < ap.rope_dims) {
-        let pair = d >> 1u;
-        let is_odd = (d & 1u) == 1u;
-        let freq = 1.0 / pow(10000.0, f32(2u * pair) / f32(ap.rope_dims));
-        let ang = f32((pos.x + wg.y)) * freq;
-        let c = cos(ang);
-        let s = sin(ang);
-        let x0 = kv_tmp[2u * pair];
-        let x1 = kv_tmp[2u * pair + 1u];
-        k_rot = select(x0 * c - x1 * s, x0 * s + x1 * c, is_odd);
-    }
-    let cache_idx = (kh * ap.capacity + (pos.x + wg.y)) * 64u + d;
-    k_cache[(kh*64u + d)*ap.capacity + pos.x + wg.y] = k_rot;
-
-    // 2. V: raw v0 capture + optional value residual + store into v_cache[kh, slot, d]
-    let v_raw = proj_buf[kv_off + kv_dim + kh * 64u + d];
-    if (ret_v0) {
-        v0_buf[wg.y * kv_dim + kh * 64u + d] = v_raw;
-    }
-    var v_val = v_raw;
-    if (has_vres) {
-        let lam = v_res_lam[kh];
-        v_val = (1.0 - lam) * v_raw + lam * v0_buf[wg.y * kv_dim + kh * 64u + d];
-    }
-    v_cache[cache_idx] = v_val;
-}
-
-@compute @workgroup_size(256)
-fn sdpa_step(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    let h = wg.x;
-    if (h >= ap.num_heads) { return; }
-    let lane = lid.x;
-    let d = lane%64u; // 0..64 (head_dim == 64)
-    let heads_per_kv = ap.num_heads / ap.num_kv_heads;
-    let kh = h / heads_per_kv;
-    let gated = (ap.flags & 1u) != 0u;
-    let has_qk = (ap.flags & 2u) != 0u;
-
-    // 1. Q: load, RMSNorm, partial RoPE
-    let offset = wg.y * (select(ap.d_model, 2u * ap.d_model, gated) + 128u * ap.num_kv_heads);
-    let q_raw = proj_buf[offset + h * 64u + d];
-    var q_val = q_raw;
-    if (has_qk) {
-        if (lane<64u) {asmem[d] = q_raw * q_raw;}
-        workgroupBarrier();
-        if (lane < 32u) { asmem[d] = asmem[d] + asmem[d + 32u]; }
-        workgroupBarrier();
-        if (lane < 16u) { asmem[d] = asmem[d] + asmem[d + 16u]; }
-        workgroupBarrier();
-        if (lane < 8u) { asmem[d] = asmem[d] + asmem[d + 8u]; }
-        workgroupBarrier();
-        if (lane < 4u) { asmem[d] = asmem[d] + asmem[d + 4u]; }
-        workgroupBarrier();
-        if (lane < 2u) { asmem[d] = asmem[d] + asmem[d + 2u]; }
-        workgroupBarrier();
-        let inv = inverseSqrt((asmem[0] + asmem[1]) / 64.0 + 1e-6);
-        q_val = q_raw * inv * q_norm_w[d];
-    }
-    if (lane<64u) {kv_tmp[d] = q_val;}
-    workgroupBarrier();
-    var q_rot = q_val;
-    if (d < ap.rope_dims) {
-        let pair = d >> 1u;
-        let is_odd = (d & 1u) == 1u;
-        let freq = 1.0 / pow(10000.0, f32(2u * pair) / f32(ap.rope_dims));
-        let ang = f32((pos.x + wg.y)) * freq;
-        let c = cos(ang);
-        let s = sin(ang);
-        let x0 = kv_tmp[2u * pair];
-        let x1 = kv_tmp[2u * pair + 1u];
-        q_rot = select(x0 * c - x1 * s, x0 * s + x1 * c, is_odd);
-    }
-
-    // One lane per key, then one lane per output channel. Tiling keeps
-    // workgroup storage bounded even for a large KV cache.
-    let len = max(pos.y, pos.x + wg.y + 1u);
-    let base = kh * ap.capacity * 64u;
-    workgroupBarrier();
-    if (lane<64u) {kv_tmp[d] = q_rot * ap.scale;}
-    workgroupBarrier();
-    var sum = 0.0;
-    var value = 0.0;
-    var peak = -1e30;
-    for (var first = 0u; first < len; first += 2048u) {
-        let end = min(first + 2048u, len);
-        var local_max = peak;
-        for (var t = first+lane; t < end; t += 256u) {
-            var dotp = 0.;
-            for (var c = 0u; c < 64u; c++) {
-                dotp = fma(kv_tmp[c], k_cache[base+c*ap.capacity+t], dotp);
-            }
-            scores[t-first] = dotp;
-            local_max = max(local_max,dotp);
-        }
-        parts[lane] = vec2f(local_max,0.);
-        workgroupBarrier();
-        for (var stride = 128u; stride > 0u; stride /= 2u) {
-            if (lane < stride) { parts[lane] = max(parts[lane],parts[lane+stride]); }
-            workgroupBarrier();
-        }
-        let next_peak = parts[0].x;
-        let scale = exp(peak-next_peak);
-        value *= scale;
-        sum *= scale;
-        peak = next_peak;
-        for (var t = first+lane; t < end; t += 256u) {
-            scores[t-first] = exp(scores[t-first]-peak);
-        }
-        workgroupBarrier();
-        for (var t = first + lane/64u; t < end; t+=4u) {
-            let w = scores[t-first];
-            value = fma(w,v_cache[base+t*64u+d],value);
-            sum += w;
-        }
-        workgroupBarrier();
-    }
-    parts[lane] = vec2f(value,sum);
-    workgroupBarrier();
-    if (lane>=64u) {return;}
-    let result = parts[d] + parts[d+64u] + parts[d+128u] + parts[d+192u];
-    var out_v = result.x / result.y;
-    if (gated) {
-        let g = proj_buf[offset + ap.d_model + h * 64u + d];
-        out_v = out_v * (1.0 / (1.0 + exp(-g)));
-    }
-    attn_out[wg.y * ap.d_model + h * 64u + d] = out_v;
-}
-"#;
-
-const WGSL_FLOW_SHADERS: &str = r#"
-struct FlowOpParams {
-    dim: u32,
-    mod_offset: u32,
-    has_affine: u32,
-    eps: f32,
-}
-
-@group(0) @binding(0) var<uniform> fp: FlowOpParams;
-@group(0) @binding(1) var<storage, read> x_buf: array<f32>;
-@group(0) @binding(2) var<storage, read> ln_w: array<f32>;
-@group(0) @binding(3) var<storage, read> ln_b: array<f32>;
-@group(0) @binding(4) var<storage, read> mods: array<f32>;
-@group(0) @binding(5) var<storage, read_write> out_buf: array<f32>;
-
-var<workgroup> fmean: array<f32, 64>;
-var<workgroup> fvar: array<f32, 64>;
-
-@compute @workgroup_size(64)
-fn layernorm_mod(@builtin(local_invocation_id) lid: vec3<u32>) {
-    let tid = lid.x;
-    let dim = fp.dim;
-    var s: f32 = 0.0;
-    var i: u32 = tid;
-    while (i < dim) {
-        s = s + x_buf[i];
-        i = i + 64u;
-    }
-    fmean[tid] = s;
-    workgroupBarrier();
-    if (tid < 32u) { fmean[tid] = fmean[tid] + fmean[tid + 32u]; }
-    workgroupBarrier();
-    if (tid < 16u) { fmean[tid] = fmean[tid] + fmean[tid + 16u]; }
-    workgroupBarrier();
-    if (tid < 8u) { fmean[tid] = fmean[tid] + fmean[tid + 8u]; }
-    workgroupBarrier();
-    if (tid < 4u) { fmean[tid] = fmean[tid] + fmean[tid + 4u]; }
-    workgroupBarrier();
-    if (tid < 2u) { fmean[tid] = fmean[tid] + fmean[tid + 2u]; }
-    workgroupBarrier();
-    let mean = (fmean[0] + fmean[1]) / f32(dim);
-
-    var v: f32 = 0.0;
-    i = tid;
-    while (i < dim) {
-        let df = x_buf[i] - mean;
-        v = fma(df, df, v);
-        i = i + 64u;
-    }
-    fvar[tid] = v;
-    workgroupBarrier();
-    if (tid < 32u) { fvar[tid] = fvar[tid] + fvar[tid + 32u]; }
-    workgroupBarrier();
-    if (tid < 16u) { fvar[tid] = fvar[tid] + fvar[tid + 16u]; }
-    workgroupBarrier();
-    if (tid < 8u) { fvar[tid] = fvar[tid] + fvar[tid + 8u]; }
-    workgroupBarrier();
-    if (tid < 4u) { fvar[tid] = fvar[tid] + fvar[tid + 4u]; }
-    workgroupBarrier();
-    if (tid < 2u) { fvar[tid] = fvar[tid] + fvar[tid + 2u]; }
-    workgroupBarrier();
-    let inv = inverseSqrt((fvar[0] + fvar[1]) / f32(dim) + fp.eps);
-
-    let sh_off = fp.mod_offset;
-    let sc_off = fp.mod_offset + dim;
-    i = tid;
-    while (i < dim) {
-        var h = (x_buf[i] - mean) * inv;
-        if (fp.has_affine != 0u) {
-            h = h * ln_w[i] + ln_b[i];
-        }
-        out_buf[i] = h * (1.0 + mods[sc_off + i]) + mods[sh_off + i];
-        i = i + 64u;
-    }
-}
-
-@compute @workgroup_size(64)
-fn silu_inplace(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i >= fp.dim) { return; }
-    let v = out_buf[i];
-    out_buf[i] = v / (1.0 + exp(-v));
-}
-
-@compute @workgroup_size(64)
-fn gated_res_add(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i >= fp.dim) { return; }
-    let gt = mods[fp.mod_offset + 2u * fp.dim + i];
-    out_buf[i] = out_buf[i] + gt * x_buf[i];
-}
-"#;
+const WGSL_SHADERS: &str = include_str!("wgpu_backend/shaders/gemv.wgsl");
+const WGSL_ELEM_SHADERS: &str = include_str!("wgpu_backend/shaders/elem.wgsl");
+const WGSL_RMS_FUSED_SHADER: &str = include_str!("wgpu_backend/shaders/rms_fused.wgsl");
+const WGSL_ATTN_SHADERS: &str = include_str!("wgpu_backend/shaders/attn.wgsl");
+const WGSL_ALIGN_SHADER: &str = include_str!("wgpu_backend/shaders/align.wgsl");
+const WGSL_FLOW_SHADERS: &str = include_str!("wgpu_backend/shaders/flow.wgsl");
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -824,11 +237,25 @@ struct GpuFlowBlock {
     mlp2: GpuLinear,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct AlignHeadParams {
+    head: u32,
+    accum: u32,
+    inv_heads: f32,
+    pad0: u32,
+}
+
 struct PrebuiltDispatch {
     pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
     wg_x: u32,
     batched: Option<(wgpu::ComputePipeline, u32)>,
+}
+
+struct AlignDispatch {
+    after_op_idx: usize,
+    bind_group: wgpu::BindGroup,
 }
 
 pub struct WgpuEngine {
@@ -837,6 +264,12 @@ pub struct WgpuEngine {
     pub adapter_name: String,
 
     step_ops: Vec<PrebuiltDispatch>,
+    align_pipeline: wgpu::ComputePipeline,
+    align_ops: Vec<AlignDispatch>,
+    align_ranges_staging: wgpu::Buffer,
+    align_range_buf: wgpu::Buffer,
+    align_out: wgpu::Buffer,
+    align_readback: wgpu::Buffer,
 
     // Autoregressive state and batch staging buffers
     prev_buf: wgpu::Buffer,
@@ -977,6 +410,10 @@ impl WgpuEngine {
             label: Some("pokka_attn"),
             source: wgpu::ShaderSource::Wgsl(WGSL_ATTN_SHADERS.into()),
         });
+        let mod_align = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pokka_align"),
+            source: wgpu::ShaderSource::Wgsl(WGSL_ALIGN_SHADER.into()),
+        });
         let mod_flow = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pokka_flow"),
             source: wgpu::ShaderSource::Wgsl(WGSL_FLOW_SHADERS.into()),
@@ -1023,6 +460,10 @@ impl WgpuEngine {
                 u_ty, ro_ty, ro_ty, ro_ty, ro_ty, rw_ty, rw_ty, rw_ty, rw_ty, u_ty,
             ],
         );
+        let (bgl_align, pl_align) = make_layout(
+            "align",
+            &[u_ty, ro_ty, ro_ty, ro_ty, u_ty, u_ty, u_ty, rw_ty],
+        );
         let (bgl_flow, pl_flow) = make_layout("flow", &[u_ty, ro_ty, ro_ty, ro_ty, ro_ty, rw_ty]);
 
         let mk_pipe = |module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, entry: &str| {
@@ -1062,6 +503,7 @@ impl WgpuEngine {
         let p_add_vec = mk_pipe(&mod_elem, &pl_elem, "add_vec_op");
         let p_kv_update = mk_pipe(&mod_attn, &pl_attn, "kv_update");
         let p_sdpa = mk_pipe(&mod_attn, &pl_attn, "sdpa_step");
+        let align_pipeline = mk_pipe(&mod_align, &pl_align, "attend_align");
         let p_ln_mod = mk_pipe(&mod_flow, &pl_flow, "layernorm_mod");
         let p_silu_inplace = mk_pipe(&mod_flow, &pl_flow, "silu_inplace");
         let p_gated_res_add = mk_pipe(&mod_flow, &pl_flow, "gated_res_add");
@@ -1232,6 +674,28 @@ impl WgpuEngine {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        let align_ranges_staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("align_ranges_staging"),
+            size: (BATCH * 16) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let align_range_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("align_range_buf"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let align_out = alloc_rw(&device, BATCH * kv_capacity, wgpu::BufferUsages::COPY_SRC);
+        let align_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("align_readback"),
+            size: (BATCH * kv_capacity * 4) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let default_heads = crate::align::default_alignment_heads(arch.num_layers, arch.num_heads);
+        let mut align_ops: Vec<AlignDispatch> = Vec::with_capacity(default_heads.len());
+        let mut align_written_first = false;
 
         let kv_elems = arch.num_kv_heads * kv_capacity * arch.head_dim();
         let k_caches: Vec<wgpu::Buffer> = (0..arch.num_layers)
@@ -1384,6 +848,47 @@ impl WgpuEngine {
                 bind_group: attention,
                 wg_x: arch.num_heads as u32,
             });
+            let sdpa_op_idx = step_ops.len() - 1;
+            let inv_heads = if default_heads.is_empty() {
+                1.0
+            } else {
+                1.0 / default_heads.len() as f32
+            };
+            for &(hl, hh) in &default_heads {
+                if hl != l_idx {
+                    continue;
+                }
+                let hp = AlignHeadParams {
+                    head: hh as u32,
+                    accum: u32::from(align_written_first),
+                    inv_heads,
+                    pad0: 0,
+                };
+                let hp_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("align_head_params"),
+                    contents: bytemuck::bytes_of(&hp),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let bg = group(
+                    &device,
+                    &bgl_align,
+                    &[
+                        &u_attn_params[l_idx],
+                        &proj_buf,
+                        &layer.q_norm_w,
+                        &k_caches[l_idx],
+                        &position,
+                        &hp_buf,
+                        &align_range_buf,
+                        &align_out,
+                    ],
+                );
+                align_ops.push(AlignDispatch {
+                    after_op_idx: sdpa_op_idx,
+                    bind_group: bg,
+                });
+                align_written_first = true;
+            }
 
             step_ops.push(project(&layer.out_proj, &attn_out_buf, &proj_out_buf));
             if let Some(np) = &layer.norm1_post_w {
@@ -1549,6 +1054,12 @@ impl WgpuEngine {
             adapter_name,
 
             step_ops,
+            align_pipeline,
+            align_ops,
+            align_ranges_staging,
+            align_range_buf,
+            align_out,
+            align_readback,
             prev_buf,
             noise_buf,
             next_lat_buf,
@@ -1653,7 +1164,8 @@ impl WgpuEngine {
         noise: &[f32],
         dim: usize,
         output: Option<&wgpu::Buffer>,
-    ) -> Result<Vec<f32>, String> {
+        align_text_len: Option<usize>,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
         let n = noise.len() / dim;
         let stride = ((dim + 1) * 4) as u64;
         let mut input = Vec::<u32>::with_capacity(n * (dim + 2));
@@ -1663,17 +1175,38 @@ impl WgpuEngine {
         }
         self.queue
             .write_buffer(&self.frames, 0, bytemuck::cast_slice(&input));
+        let capture_align = align_text_len.is_some_and(|tl| tl > 0 && !self.align_ops.is_empty());
         let mut enc = self.device.create_command_encoder(&Default::default());
         for i in 0..n as u64 {
             let offset = i * (stride + 4);
             enc.copy_buffer_to_buffer(&self.frames, offset, &self.position, 0, 8);
             enc.copy_buffer_to_buffer(&self.frames, offset + 8, &self.noise_buf, 0, stride - 4);
+            if capture_align {
+                enc.copy_buffer_to_buffer(
+                    &self.align_ranges_staging,
+                    i * 16,
+                    &self.align_range_buf,
+                    0,
+                    16,
+                );
+            }
             {
                 let mut pass = enc.begin_compute_pass(&Default::default());
-                for op in &self.step_ops {
+                let mut a_cursor = 0usize;
+                for (op_idx, op) in self.step_ops.iter().enumerate() {
                     pass.set_pipeline(&op.pipeline);
                     pass.set_bind_group(0, &op.bind_group, &[]);
                     pass.dispatch_workgroups(op.wg_x, 1, 1);
+                    if capture_align {
+                        while a_cursor < self.align_ops.len()
+                            && self.align_ops[a_cursor].after_op_idx == op_idx
+                        {
+                            pass.set_pipeline(&self.align_pipeline);
+                            pass.set_bind_group(0, &self.align_ops[a_cursor].bind_group, &[]);
+                            pass.dispatch_workgroups(1, 1, 1);
+                            a_cursor += 1;
+                        }
+                    }
                 }
             }
             enc.copy_buffer_to_buffer(&self.next_lat_buf, 0, &self.prev_buf, 0, stride - 4);
@@ -1703,13 +1236,28 @@ impl WgpuEngine {
                 );
             }
         }
+        if let Some(tl) = align_text_len.filter(|_| capture_align) {
+            enc.copy_buffer_to_buffer(
+                &self.align_out,
+                0,
+                &self.align_readback,
+                0,
+                (n * tl * 4) as u64,
+            );
+        }
         self.queue.submit(Some(enc.finish()));
-        read_floats(
+        let frames = read_floats(
             &self.device,
             &self.readback_buf,
             if output.is_some() { n } else { n * (dim + 1) },
         )
-        .await
+        .await?;
+        let align_rows = if let Some(tl) = align_text_len.filter(|_| capture_align) {
+            read_floats(&self.device, &self.align_readback, n * tl).await?
+        } else {
+            Vec::new()
+        };
+        Ok((frames, align_rows))
     }
 }
 
@@ -1803,13 +1351,39 @@ impl WgpuEngine {
         noise_override: Option<&[f32]>,
         on_chunk: F,
     ) -> Result<GenStats, String> {
-        pollster::block_on(self.stream_until_async(
+        self.stream_until_with_attn(
             model,
             token_ids,
             voice_latents,
             voice_frames,
             params,
             noise_override,
+            None,
+            on_chunk,
+        )
+    }
+
+    #[cfg(feature = "wgpu-gpu")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_until_with_attn<F: FnMut(&[f32]) -> bool>(
+        &self,
+        model: &PokkaModel,
+        token_ids: &[u32],
+        voice_latents: &[f32],
+        voice_frames: usize,
+        params: &GenParams,
+        noise_override: Option<&[f32]>,
+        attn_cap: Option<&mut crate::align::AttentionCapture>,
+        on_chunk: F,
+    ) -> Result<GenStats, String> {
+        pollster::block_on(self.stream_until_with_attn_async(
+            model,
+            token_ids,
+            voice_latents,
+            voice_frames,
+            params,
+            noise_override,
+            attn_cap,
             on_chunk,
         ))
     }
@@ -1851,6 +1425,31 @@ impl WgpuEngine {
         voice_frames: usize,
         params: &GenParams,
         noise_override: Option<&[f32]>,
+        on_chunk: F,
+    ) -> Result<GenStats, String> {
+        self.stream_until_with_attn_async(
+            model,
+            token_ids,
+            voice_latents,
+            voice_frames,
+            params,
+            noise_override,
+            None,
+            on_chunk,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_until_with_attn_async<F: FnMut(&[f32]) -> bool>(
+        &self,
+        model: &PokkaModel,
+        token_ids: &[u32],
+        voice_latents: &[f32],
+        voice_frames: usize,
+        params: &GenParams,
+        noise_override: Option<&[f32]>,
+        mut attn_cap: Option<&mut crate::align::AttentionCapture>,
         mut on_chunk: F,
     ) -> Result<GenStats, String> {
         let ldim = model.config.arch.ldim();
@@ -1860,6 +1459,30 @@ impl WgpuEngine {
         #[cfg(not(target_arch = "wasm32"))]
         self.device.poll(wgpu::Maintain::Wait);
         let prefill_ms = t_start.ms();
+
+        let align_text_len = attn_cap
+            .as_deref()
+            .filter(|cap| {
+                !token_ids.is_empty()
+                    && token_ids.len() <= self.kv_capacity
+                    && cap.selected_heads().is_some()
+            })
+            .map(|_| token_ids.len());
+        if let Some(tl) = align_text_len {
+            let text_start = (1 + voice_frames) as u32;
+            let mut ranges = [0u32; BATCH * 4];
+            for b in 0..BATCH {
+                ranges[b * 4] = text_start;
+                ranges[b * 4 + 1] = tl as u32;
+                ranges[b * 4 + 2] = b as u32;
+                ranges[b * 4 + 3] = 0;
+            }
+            self.queue.write_buffer(
+                &self.align_ranges_staging,
+                0,
+                bytemuck::cast_slice(&ranges),
+            );
+        }
 
         let mut vocos_state = self.vocoder.is_none().then(|| model.vocos.new_state());
         let mut gpu_state = self.vocoder.as_ref().map(|v| (v, v.state()));
@@ -1877,6 +1500,8 @@ impl WgpuEngine {
         };
 
         let mut limit = params.max_steps.min(self.kv_capacity - p_c);
+        let max_onset_step = prime_frames + 8;
+        let mut speech_started = false;
         let mut steps_done = 0;
         let mut total_samples = 0;
         let mut ttfa_ms = 0.;
@@ -1885,22 +1510,31 @@ impl WgpuEngine {
         while steps_done < limit {
             let target = if total_samples == 0 {
                 prime_frames
+            } else if !speech_started && steps_done < max_onset_step {
+                1
             } else {
                 chunk_sz
             };
             let n = (limit - steps_done).min(target).min(BATCH);
             let timer = Timer::new();
-            for (i, row) in noise[..n * ldim].chunks_exact_mut(ldim).enumerate() {
-                let offset = (steps_done + i) * ldim;
-                if let Some(src) = noise_override.and_then(|x| x.get(offset..offset + ldim)) {
-                    row.copy_from_slice(src);
-                } else {
-                    rng.fill_normal(row, std_dev);
-                }
-            }
+            crate::gpu_common::fill_noise_batch(
+                &mut noise,
+                steps_done,
+                n,
+                ldim,
+                &mut rng,
+                std_dev,
+                noise_override,
+            );
             let output = self.vocoder.as_ref().map(|v| &v.latents);
-            let frames = self
-                .decode_batch(p_c + steps_done, &noise[..n * ldim], ldim, output)
+            let (frames, align_rows) = self
+                .decode_batch(
+                    p_c + steps_done,
+                    &noise[..n * ldim],
+                    ldim,
+                    output,
+                    align_text_len,
+                )
                 .await?;
             let start = steps_done;
             decode_ms += timer.ms();
@@ -1918,8 +1552,13 @@ impl WgpuEngine {
                     break;
                 }
             }
-            let timer = Timer::new();
             let buffered = steps_done - start;
+            if let (Some(cap), Some(tl)) = (attn_cap.as_deref_mut(), align_text_len) {
+                if buffered > 0 && align_rows.len() >= buffered * tl {
+                    cap.push_rows(&align_rows[..buffered * tl]);
+                }
+            }
+            let timer = Timer::new();
             let pcm = if let Some((gpu, state)) = &mut gpu_state {
                 gpu.decode(&self.device, &self.queue, buffered, state, false)
                     .await?
@@ -1931,6 +1570,9 @@ impl WgpuEngine {
             denorm_buf.clear();
             vocos_ms += timer.ms();
             if !pcm.is_empty() {
+                if !speech_started && crate::model::has_speech_energy(&pcm) {
+                    speech_started = true;
+                }
                 if total_samples == 0 {
                     ttfa_ms = t_start.ms();
                 }

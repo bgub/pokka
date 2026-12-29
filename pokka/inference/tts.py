@@ -191,9 +191,18 @@ class PokkaTTS:
         voice: Voice = None,
         variety: str | None = None,
         temp: float = 0.25,
+        timestamps: bool = False,
+        max_pause_seconds: float | None = 0.6,
         **kwargs,
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Synthesize arbitrary-length text into a 24 kHz float32 waveform."""
+        """Synthesize arbitrary-length text into a 24 kHz float32 waveform.
+
+        Set ``timestamps=True`` to include word-level timestamps in ``info["words"]``
+        (each item has ``word``, ``start_s``, ``end_s``, ``char_start``, ``char_end``).
+        Words are as written, and ``text[char_start:char_end]`` is the word.
+        ``max_pause_seconds`` caps interior dead-silence runs within a chunk (default 0.6 s;
+        pass ``None`` to disable).
+        """
         v = self._resolve_voice(voice, lang, variety, text)
         return self.model.generate_text(
             text,
@@ -202,6 +211,8 @@ class PokkaTTS:
             frontend=self.frontend,
             variety=variety,
             temp=temp,
+            timestamps=timestamps,
+            max_pause_seconds=max_pause_seconds,
             **kwargs,
         )
 
@@ -213,9 +224,18 @@ class PokkaTTS:
         voice: Voice = None,
         variety: str | None = None,
         temp: float = 0.25,
+        timestamps_out: list[dict[str, Any]] | None = None,
+        on_word: Callable[[dict[str, Any]], None] | None = None,
+        max_pause_seconds: float | None = 0.6,
         **kwargs,
     ) -> Iterator[np.ndarray]:
-        """Stream 24 kHz float32 audio chunks for arbitrary-length text."""
+        """Stream 24 kHz float32 audio chunks for arbitrary-length text.
+
+        Pass ``timestamps_out`` (a list) and/or ``on_word`` (a callback) to receive
+        live word-level timestamps as words finish speaking, in the same form as
+        :meth:`generate` returns them. ``max_pause_seconds`` caps interior dead-silence
+        runs within a chunk (default 0.6 s; pass ``None`` to disable).
+        """
         v = self._resolve_voice(voice, lang, variety, text)
         return self.model.stream_text(
             text,
@@ -224,5 +244,8 @@ class PokkaTTS:
             frontend=self.frontend,
             variety=variety,
             temp=temp,
+            timestamps_out=timestamps_out,
+            on_word=on_word,
+            max_pause_seconds=max_pause_seconds,
             **kwargs,
         )

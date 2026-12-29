@@ -305,12 +305,7 @@ impl GpuVocos {
         let windows = buf((max_hops + 6) * 960);
         let history = buf(3 * 960);
         let pcm = buf((max_hops + 3) * 240);
-        let twiddles: Vec<_> = (0..960)
-            .flat_map(|i| {
-                let (s, c) = (std::f64::consts::TAU * i as f64 / 960.).sin_cos();
-                [c as f32, s as f32]
-            })
-            .collect();
+        let twiddles = crate::gpu_common::vocos_twiddle_960();
         let final_ops = vec![
             ln(&h, &v.final_norm_w, &v.final_norm_b, &normalized),
             linear(&v.head, &normalized, &spec),

@@ -13,6 +13,7 @@ import os
 import random
 import re
 import unicodedata as ud
+from bisect import bisect_left
 from collections.abc import Callable
 from functools import lru_cache, partial
 from pathlib import Path
@@ -299,6 +300,28 @@ def _cjk_segments(lang: str, text: str, overrides: bool):
         else:
             yield lang, match[0]
     yield "literal", text[cursor:]
+
+
+# (word, tok_start, tok_end, char_start, char_end)
+WordSpan = tuple[str, int, int, int, int]
+
+
+def _without_added_diacritics(text: str, vocalized: str, words: list[WordSpan]) -> list[WordSpan]:
+    """Point words of ``vocalized`` at ``text``, which has the same letters."""
+
+    def letters(s: str) -> list[int]:
+        return [i for i, c in enumerate(s) if not has_arabic_diacritics(c)]
+
+    kept, voiced = letters(text), letters(vocalized)
+    if [text[i] for i in kept] != [vocalized[i] for i in voiced]:
+        raise ValueError("ar_diacritizer may only add or remove diacritics when timestamps are on")
+    kept.append(len(text))
+    out = []
+    for _, tok_start, tok_end, char_start, char_end in words:
+        # Letters before each edge; a letter's own diacritics stay with it.
+        start, end = kept[bisect_left(voiced, char_start)], kept[bisect_left(voiced, char_end)]
+        out.append((text[start:end], tok_start, tok_end, start, end))
+    return out
 
 
 class PokkaV5Frontend:
@@ -1229,6 +1252,37 @@ class PokkaV5Frontend:
                             ids.extend(self._literal(c))
             result.append(ids)
         return result
+
+    def encode_with_spans(
+        self,
+        language: str,
+        text: str,
+        *,
+        variety: str | None = None,
+    ) -> tuple[list[int], list[WordSpan]]:
+        """Encode ``text`` and return ``(token_ids, word_spans)``.
+
+        Each span is ``(word, tok_start, tok_end, char_start, char_end)`` with
+        ``text[char_start:char_end] == word``. Words are as written before normalization
+        (``$42.50``).
+        """
+        if language == "auto":
+            language = detect_language(text)
+            if variety is not None and VARIETY_TO_LANG.get(variety) != language:
+                variety = None
+        if language == "ar" and variety is None:
+            variety = "ar-MSA"
+        if language == "ar" and variety == "ar-MSA" and self.ar_diacritizer is not None:
+            vocalized = self.ar_diacritizer(text)
+        else:
+            vocalized = text
+        self.prepare_native()
+        if self._native is None:
+            raise RuntimeError(
+                "Word timestamp spans require the native Rust frontend (initialize via PokkaTTS.from_pretrained)"
+            )
+        ids, words = self._native.encode_with_spans(language, vocalized, variety)
+        return ids, words if vocalized == text else _without_added_diacritics(text, vocalized, words)
 
     def encode(
         self,

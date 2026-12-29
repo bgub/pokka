@@ -1,11 +1,39 @@
 //! Shared validation, quantization-packing, and streaming-control helpers for the
-//! native Metal and CUDA backends.
+//! GPU backends (Metal, CUDA, and WebGPU).
 
 use crate::model::SimpleRng;
+#[cfg(any(
+    all(feature = "wgpu-gpu", target_os = "macos", target_arch = "aarch64"),
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 use crate::{GenParams, PokkaModel};
+#[cfg(any(
+    all(feature = "wgpu-gpu", target_os = "macos", target_arch = "aarch64"),
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 use half::f16;
+#[cfg(any(
+    all(feature = "wgpu-gpu", target_os = "macos", target_arch = "aarch64"),
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 use std::ops::Range;
 
+#[cfg(any(
+    all(feature = "wgpu-gpu", target_os = "macos", target_arch = "aarch64"),
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 pub(crate) fn validate_model(
     model: &PokkaModel,
     capacity: usize,
@@ -51,6 +79,13 @@ pub(crate) fn validate_model(
     Ok(())
 }
 
+#[cfg(any(
+    all(feature = "wgpu-gpu", target_os = "macos", target_arch = "aarch64"),
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 pub(crate) fn validate_transformer_layers(m: &PokkaModel, backend: &str) -> Result<(), String> {
     let arch = &m.config.arch;
     let d = arch.d_model;
@@ -78,6 +113,13 @@ pub(crate) fn validate_transformer_layers(m: &PokkaModel, backend: &str) -> Resu
     Ok(())
 }
 
+#[cfg(any(
+    all(feature = "wgpu-gpu", target_os = "macos", target_arch = "aarch64"),
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 pub(crate) fn validate_vocos_layout(m: &PokkaModel, backend: &str) -> Result<(), String> {
     let v = &m.vocos;
     let c = &v.cfg;
@@ -112,6 +154,13 @@ pub(crate) fn vocos_twiddle_960() -> Vec<f32> {
 
 /// Quantize a dense `[n, k]` F32 weight matrix into Q8_16 codes plus interleaved
 /// `(scale, bias)` IEEE-754 `f16` bit pairs (no intermediate `Vec<f32>`).
+#[cfg(any(
+    all(feature = "wgpu-gpu", target_os = "macos", target_arch = "aarch64"),
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 pub(crate) fn quantize_f32_to_q8_16(weight: &[f32], k: usize, n: usize) -> (Vec<u8>, Vec<u16>) {
     const GS: usize = 16;
     let ng = k / GS;
@@ -145,6 +194,13 @@ pub(crate) fn quantize_f32_to_q8_16(weight: &[f32], k: usize, n: usize) -> (Vec<
 }
 
 /// Interleave per-group `(scale, qbias)` directly into IEEE-754 `f16` bit pairs.
+#[cfg(any(
+    all(feature = "wgpu-gpu", target_os = "macos", target_arch = "aarch64"),
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 pub(crate) fn pack_affine_f16_pairs(scales: &[f32], qbiases: &[f32]) -> Vec<u16> {
     let mut out = Vec::with_capacity(scales.len() * 2);
     for (&s, &b) in scales.iter().zip(qbiases) {
@@ -154,12 +210,46 @@ pub(crate) fn pack_affine_f16_pairs(scales: &[f32], qbiases: &[f32]) -> Vec<u16>
     out
 }
 
+#[cfg(any(
+    all(feature = "wgpu-gpu", target_os = "macos", target_arch = "aarch64"),
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 pub(crate) fn f32_to_f16_bits(src: &[f32], dst: &mut [u16]) {
     for (o, &v) in dst.iter_mut().zip(src) {
         *o = f16::from_f32(v).to_bits();
     }
 }
 
+/// Fill `count` rows of width `ldim` into `dst[..count * ldim]` starting at decode step `start_step`.
+pub(crate) fn fill_noise_batch(
+    dst: &mut [f32],
+    start_step: usize,
+    count: usize,
+    ldim: usize,
+    rng: &mut SimpleRng,
+    std_dev: f32,
+    noise_override: Option<&[f32]>,
+) {
+    for (i, row) in dst[..count * ldim].chunks_exact_mut(ldim).enumerate() {
+        let off = (start_step + i) * ldim;
+        if let Some(src) = noise_override.and_then(|x| x.get(off..off + ldim)) {
+            row.copy_from_slice(src);
+        } else {
+            rng.fill_normal(row, std_dev);
+        }
+    }
+}
+
+#[cfg(any(
+    all(feature = "wgpu-gpu", target_os = "macos", target_arch = "aarch64"),
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 pub(crate) fn fill_noise_range(
     dst: &mut [f32],
     range: Range<usize>,
@@ -167,16 +257,26 @@ pub(crate) fn fill_noise_range(
     std_dev: f32,
     noise_override: Option<&[f32]>,
 ) {
-    for i in range {
-        let row = &mut dst[i * 32..(i + 1) * 32];
-        if let Some(v) = noise_override.and_then(|x| x.get(i * 32..i * 32 + 32)) {
-            row.copy_from_slice(v);
-        } else {
-            rng.fill_normal(row, std_dev);
-        }
-    }
+    let start = range.start;
+    let count = range.len();
+    fill_noise_batch(
+        &mut dst[start * 32..(start + count) * 32],
+        start,
+        count,
+        32,
+        rng,
+        std_dev,
+        noise_override,
+    );
 }
 
+#[cfg(any(
+    all(feature = "wgpu-gpu", target_os = "macos", target_arch = "aarch64"),
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 pub(crate) fn update_eos_limit(
     scores: &[f32],
     batch_start: usize,

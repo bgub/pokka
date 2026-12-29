@@ -18,6 +18,14 @@ pub(super) struct Layer {
     pub(super) down: Linear,
 }
 
+pub(super) struct AlignTarget<'a> {
+    pub buf: &'a Buffer,
+    pub heads: &'a [(usize, usize)],
+    pub text_start: usize,
+    pub text_len: usize,
+    pub step: usize,
+}
+
 pub(super) struct Transformer {
     pub(super) layers: Vec<Layer>,
     pub(super) d: usize,
@@ -199,16 +207,64 @@ impl Transformer {
                 rows,
                 64,
             );
-            self.run(p, rows, 0, true);
+            self.run(p, rows, 0, true, None);
         });
         cmd.commit();
         cmd.to_owned()
     }
 
-    fn run(&self, p: &Pass, rows: usize, slot: usize, prefix: bool) {
+    fn dispatch_align(
+        &self,
+        p: &Pass,
+        layer_idx: usize,
+        l: &Layer,
+        slot: usize,
+        align: &AlignTarget<'_>,
+        written_any: &mut bool,
+    ) {
+        if align.text_len == 0 || align.heads.is_empty() {
+            return;
+        }
+        let pipes = p.kernels.p();
+        let inv_heads = 1.0f32 / align.heads.len() as f32;
+        for &(hl, hh) in align.heads {
+            if hl != layer_idx {
+                continue;
+            }
+            let ap = [
+                ((self.d as u32) << 16) | (self.kv as u32),
+                ((slot as u32) << 16) | (self.cap as u32),
+                ((self.rotary as u32) << 16) | (hh as u32),
+                align.text_start as u32,
+                align.text_len as u32,
+                ((align.step as u32) << 1) | u32::from(*written_any),
+                0.125f32.to_bits(),
+                inv_heads.to_bits(),
+            ];
+            p.dispatch(
+                &pipes.attend_align,
+                &[&self.proj, &l.q, &l.keys, align.buf],
+                &ap,
+                1,
+                1,
+                256,
+            );
+            *written_any = true;
+        }
+    }
+
+    fn run(
+        &self,
+        p: &Pass,
+        rows: usize,
+        slot: usize,
+        prefix: bool,
+        align: Option<&AlignTarget<'_>>,
+    ) {
         let pipes = p.kernels.p();
         let d = self.d as u32;
         let rms_threads = self.d / 4;
+        let mut align_written = false;
         let fuse_rms = !prefix
             && rows == 1
             && self.d <= 1024
@@ -277,6 +333,9 @@ impl Transformer {
                     1,
                     256,
                 );
+                if let Some(a) = align {
+                    self.dispatch_align(p, i, l, slot, a, &mut align_written);
+                }
                 l.output.apply(p, &self.attn, &self.delta, 1);
                 l.up.apply_q8_swiglu_rms(
                     p,
@@ -341,6 +400,9 @@ impl Transformer {
                     1,
                     256,
                 );
+                if let Some(a) = align {
+                    self.dispatch_align(p, i, l, slot, a, &mut align_written);
+                }
             } else {
                 p.dispatch(
                     &pipes.kv_write,
@@ -416,9 +478,20 @@ impl Transformer {
 
     /// Run one autoregressive transformer step and return the half-precision
     /// conditioning buffer (`cond_dim` elements) for FlowNet & EOS.
+    #[allow(dead_code)]
     pub fn step(&self, p: &Pass, slot: usize, prev: &Buffer) -> &Buffer {
+        self.step_with_align(p, slot, prev, None)
+    }
+
+    pub fn step_with_align(
+        &self,
+        p: &Pass,
+        slot: usize,
+        prev: &Buffer,
+        align: Option<&AlignTarget<'_>>,
+    ) -> &Buffer {
         self.input.apply(p, prev, &self.x, 1);
-        self.run(p, 1, slot, false);
+        self.run(p, 1, slot, false, align);
         if let Some(proj) = &self.z {
             proj.apply(p, &self.norm, &self.delta, 1);
             &self.delta

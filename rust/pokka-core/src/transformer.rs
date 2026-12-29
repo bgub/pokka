@@ -612,6 +612,21 @@ impl V4Transformer {
 
     /// Zero-allocation single-token causal B=1 step at position `slot = cache.len`.
     pub fn step_b1(&self, x: &mut [f32], cache: &mut KvCache, sc: &mut StepScratch) {
+        self.step_b1_with_attn(x, cache, sc, None);
+    }
+
+    /// Single-token causal B=1 step with optional opt-in attention capture over the text prefix.
+    /// Zero overhead when `attn_cap` is `None`.
+    pub fn step_b1_with_attn(
+        &self,
+        x: &mut [f32],
+        cache: &mut KvCache,
+        sc: &mut StepScratch,
+        mut attn_cap: Option<&mut crate::align::AttentionCapture>,
+    ) {
+        if let Some(cap) = attn_cap.as_deref_mut() {
+            cap.begin_step();
+        }
         let d_model = self.arch.d_model;
         let num_heads = self.arch.num_heads;
         let num_kv = self.arch.num_kv_heads;
@@ -699,6 +714,22 @@ impl V4Transformer {
             let kc_ref: &[f32] = kc;
             let vc_ref: &[f32] = vc;
             let q_ref = &sc.proj_buf[..d_model];
+            let cap_info = attn_cap.as_deref_mut().and_then(|cap| {
+                let mask = cap.layer_mask(l_idx);
+                (mask != 0 && cap.text_start + cap.text_len <= attend_len)
+                    .then(|| (cap.text_start, cap.text_len, mask, cap.scratch_ptr()))
+            });
+            let record_head = |h: usize, scores: &[f32]| {
+                if let Some((ts, tl, mask, sptr)) = cap_info {
+                    if h < 64 && (mask & (1u64 << h)) != 0 {
+                        // SAFETY: each head `h` writes to its own disjoint `[h*tl..(h+1)*tl]` slice.
+                        let dst_row = unsafe {
+                            std::slice::from_raw_parts_mut((sptr as *mut f32).add(h * tl), tl)
+                        };
+                        dst_row.copy_from_slice(&scores[ts..ts + tl]);
+                    }
+                }
+            };
             if attend_len >= 64 {
                 pool::parallel_chunks_mut(
                     &mut sc.attn_out,
@@ -730,6 +761,7 @@ impl V4Transformer {
                                     &mut scores[..attend_len],
                                     &mut dst[j * head_dim..(j + 1) * head_dim],
                                 );
+                                record_head(h, &scores);
                             }
                         });
                     },
@@ -748,6 +780,12 @@ impl V4Transformer {
                         &mut sc.scores[..attend_len],
                         &mut sc.attn_out[h * head_dim..(h + 1) * head_dim],
                     );
+                    record_head(h, &sc.scores);
+                }
+            }
+            if cap_info.is_some() {
+                if let Some(cap) = attn_cap.as_deref_mut() {
+                    cap.finish_layer(l_idx);
                 }
             }
 
@@ -775,6 +813,9 @@ impl V4Transformer {
                 rms_norm_inplace(&mut sc.proj_out, np, 1e-6);
             }
             add_slice_inplace(x, &sc.proj_out);
+        }
+        if let Some(cap) = attn_cap {
+            cap.finish_step();
         }
         cache.len = attend_len;
     }

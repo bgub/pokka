@@ -1,6 +1,6 @@
 [package]
 name = "pokka-core"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Portable pure-Rust CPU (NEON/AVX2/WASM-SIMD128), CUDA, Metal, and WebGPU inference engine for Pokka TTS"
@@ -12,7 +12,7 @@ wgpu-gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster", "dep:metal", "dep:objc"]
 wgpu-web = ["dep:wgpu", "dep:bytemuck"]
 
 [dependencies]
-intone = "0.1.1"
+intone = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 half = "2"

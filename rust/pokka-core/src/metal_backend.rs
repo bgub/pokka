@@ -43,6 +43,7 @@ pub struct MetalEngine {
     noise_buf: Buffer,
     prev_buf: Buffer,
     outputs: [Output; 2],
+    align_buf: Option<(Buffer, usize)>,
 }
 
 fn wait(cmd: &CommandBufferRef) -> Result<(), String> {
@@ -81,6 +82,8 @@ impl Output {
     }
 }
 
+type MetalAlignCfg<'a> = (&'a Buffer, &'a [(usize, usize)], usize, usize);
+
 impl MetalEngine {
     fn init_shared(
         model: &PokkaModel,
@@ -114,8 +117,17 @@ impl MetalEngine {
                 pcm: g.readback(MAX_BATCH * FRAME),
                 eos: g.readback(capacity),
             }),
+            align_buf: None,
             g,
         }
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.transformer.layers.len()
+    }
+
+    pub fn num_heads(&self) -> usize {
+        self.transformer.d / 64
     }
 
     pub fn new(model: &PokkaModel, capacity: usize) -> Result<Self, String> {
@@ -182,6 +194,7 @@ impl MetalEngine {
         (cmd.to_owned(), samples)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare(
         &self,
         start: usize,
@@ -190,11 +203,23 @@ impl MetalEngine {
         prefix: usize,
         noise: &Buffer,
         prev: &Buffer,
+        align: Option<MetalAlignCfg<'_>>,
     ) -> Batch {
         let cmd = self.g.queue.new_command_buffer();
         self.g.encode(cmd, |pass| {
             for step in start..end {
-                let z = self.transformer.step(pass, prefix + step, prev);
+                let target = align.map(|(buf, heads, text_start, text_len)| {
+                    transformer::AlignTarget {
+                        buf,
+                        heads,
+                        text_start,
+                        text_len,
+                        step,
+                    }
+                });
+                let z = self
+                    .transformer
+                    .step_with_align(pass, prefix + step, prev, target.as_ref());
                 self.flow.step(
                     pass,
                     step,
@@ -240,6 +265,22 @@ impl MetalEngine {
         voice_frames: usize,
         params: &GenParams,
         noise_override: Option<&[f32]>,
+        emit: impl FnMut(&[f32]) -> bool,
+    ) -> Result<GenStats, String> {
+        self.stream_until_with_attn(ids, voice, voice_frames, params, noise_override, None, emit)
+    }
+
+    /// Stream PCM while optionally capturing selected alignment-head attention weights
+    /// over `[1 + voice_frames .. 1 + voice_frames + ids.len()]` on Metal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_until_with_attn(
+        &mut self,
+        ids: &[u32],
+        voice: &[f32],
+        voice_frames: usize,
+        params: &GenParams,
+        noise_override: Option<&[f32]>,
+        mut attn_cap: Option<&mut crate::align::AttentionCapture>,
         mut emit: impl FnMut(&[f32]) -> bool,
     ) -> Result<GenStats, String> {
         if voice_frames >= self.capacity
@@ -256,6 +297,29 @@ impl MetalEngine {
             if limit == 0 {
                 return Ok(stats);
             }
+
+            // Prepare optional GPU readback buffer for alignment heads.
+            let align_heads = attn_cap
+                .as_deref()
+                .filter(|_| !ids.is_empty())
+                .and_then(|cap| cap.selected_heads().map(<[_]>::to_vec));
+            if align_heads.is_some() {
+                let needed = limit * ids.len();
+                let need_alloc = self
+                    .align_buf
+                    .as_ref()
+                    .is_none_or(|(_, cap)| *cap < needed);
+                if need_alloc {
+                    let cap = needed.next_multiple_of(4096);
+                    self.align_buf = Some((self.g.readback(cap), cap));
+                }
+            }
+            let align_cfg = align_heads.as_deref().and_then(|heads| {
+                self.align_buf
+                    .as_ref()
+                    .map(|(buf, _)| (buf, heads, 1 + voice_frames, ids.len()))
+            });
+
             let prefill = self.transformer.prefill(&self.g, ids, voice, voice_frames);
             let mut rng = SimpleRng::new(params.seed);
             let std_dev = params.temp.max(0.).sqrt();
@@ -272,7 +336,15 @@ impl MetalEngine {
             };
             gpu_common::f32_to_f16_bits(&self.bos_emb, prev_dst);
             let prepare = |start, end, index| {
-                self.prepare(start, end, index, prefix, &self.noise_buf, &self.prev_buf)
+                self.prepare(
+                    start,
+                    end,
+                    index,
+                    prefix,
+                    &self.noise_buf,
+                    &self.prev_buf,
+                    align_cfg,
+                )
             };
             let mut batch = prepare(0, first_end, 0);
             batch.submit();
@@ -314,6 +386,17 @@ impl MetalEngine {
                     params,
                     &mut limit,
                 );
+                if let (Some(cap), Some((abuf, _, _, tl))) = (attn_cap.as_deref_mut(), align_cfg) {
+                    let valid_end = batch.end.min(limit);
+                    if valid_end > batch.start {
+                        let rows = Output::read(
+                            abuf,
+                            batch.start * tl,
+                            (valid_end - batch.start) * tl,
+                        );
+                        cap.push_rows(rows);
+                    }
+                }
                 if batch.end >= limit {
                     next = None;
                 } else if next.as_ref().is_some_and(|b| b.end > limit) {

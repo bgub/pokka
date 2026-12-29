@@ -4,29 +4,86 @@ from __future__ import annotations
 
 import argparse
 import importlib.metadata
+import json
+import re
 import sys
 import time
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import soundfile as sf
 
 from pokka.inference.tts import PokkaTTS
 
 _AUDIO_EXTS = {".wav", ".flac", ".ogg", ".mp3", ".m4a", ".opus", ".aiff", ".aif"}
+_CLOSING_PUNCTUATION = re.compile(r"""[.,;:!?…%)\]}»”’"'、。，！？；：」』）】》،؛؟।]*""")
+
+
+def _fmt_ts(seconds: float, sep: str) -> str:
+    ms = max(0, round(seconds * 1000))
+    h, rem = divmod(ms, 3_600_000)
+    m, rem = divmod(rem, 60_000)
+    s, ms = divmod(rem, 1_000)
+    return f"{h:02d}:{m:02d}:{s:02d}{sep}{ms:03d}"
+
+
+def _group_subtitle_cues(
+    words: list[dict[str, Any]],
+    source: str,
+    max_words: int = 8,
+    max_chars: int = 42,
+    pause_break_s: float = 0.35,
+) -> list[tuple[float, float, str]]:
+    """Group ``words`` into cues that show ``source`` as written, with its punctuation."""
+    groups: list[list[dict[str, Any]]] = []
+    for w in words:
+        if (
+            not groups
+            or len(groups[-1]) >= max_words
+            or w["char_end"] - groups[-1][0]["char_start"] > max_chars
+            or w["start_s"] - groups[-1][-1]["end_s"] >= pause_break_s
+        ):
+            groups.append([])
+        groups[-1].append(w)
+
+    cues = []
+    start = 0
+    for i, group in enumerate(groups):
+        end = group[-1]["char_end"]
+        limit = groups[i + 1][0]["char_start"] if i + 1 < len(groups) else len(source)
+        # Punctuation after the last word, but not an opening bracket or quote before the next.
+        end = _CLOSING_PUNCTUATION.match(source, end, limit).end()
+        text = " ".join(source[start:end].split())
+        start = end
+        cues.append((group[0]["start_s"], group[-1]["end_s"], text))
+    return cues
+
+
+def _format_timestamps(words: list[dict[str, Any]], fmt: str, source: str) -> str:
+    if fmt == "srt":
+        lines = []
+        for idx, (s, e, txt) in enumerate(_group_subtitle_cues(words, source), 1):
+            lines.append(f"{idx}\n{_fmt_ts(s, ',')} --> {_fmt_ts(e, ',')}\n{txt}\n")
+        return "\n".join(lines)
+    if fmt == "vtt":
+        lines = ["WEBVTT\n"]
+        for s, e, txt in _group_subtitle_cues(words, source):
+            lines.append(f"{_fmt_ts(s, '.')} --> {_fmt_ts(e, '.')}\n{txt}\n")
+        return "\n".join(lines)
+    return json.dumps(words, ensure_ascii=False, indent=2) + "\n"
 
 
 def _package_version() -> str:
     try:
         return importlib.metadata.version("pokka-tts")
     except importlib.metadata.PackageNotFoundError:
-        return "1.1.0"
+        return "1.2.0"
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="pokka",
-        description="Pokka 1.0 — fast, local, 25-language text-to-speech with zero-shot voice cloning.",
+        description="Pokka — fast, local, 25-language text-to-speech with zero-shot voice cloning.",
     )
     p.add_argument(
         "text",
@@ -75,7 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--backend",
-        choices=["auto", "metal", "wgpu", "cpu"],
+        choices=["auto", "metal", "cuda", "wgpu", "cpu"],
         default="auto",
         help="Inference backend (default: auto).",
     )
@@ -96,6 +153,19 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=10.0,
         help="Maximum seconds of active reference speech to encode when cloning a voice (default: 10.0).",
+    )
+    p.add_argument(
+        "--timestamps",
+        default=None,
+        metavar="PATH",
+        help="Write word-level timestamps to PATH (.json, .srt, .vtt, or '-' for JSON on stdout).",
+    )
+    p.add_argument(
+        "--max-pause",
+        type=float,
+        default=0.6,
+        metavar="SECONDS",
+        help="Cap interior dead-silence pauses within a chunk in seconds (default: 0.6; 0 disables).",
     )
     p.add_argument(
         "--list-voices",
@@ -148,19 +218,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             voice_arg = tts.encode_voice(vpath, max_seconds=args.max_ref_seconds)
 
     t0 = time.perf_counter()
-    wav, _info = tts.generate(
+    want_ts = args.timestamps is not None
+    max_pause = None if args.max_pause <= 0 else args.max_pause
+    wav, info = tts.generate(
         text,
         lang=args.lang,
         voice=voice_arg,
         variety=args.variety,
         temp=args.temp,
         seed=args.seed,
+        timestamps=want_ts,
+        max_pause_seconds=max_pause,
     )
     elapsed = max(time.perf_counter() - t0, 1e-6)
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(out_path), wav, tts.SAMPLE_RATE)
+
+    if args.timestamps is not None:
+        words = info.get("words", [])
+        if args.timestamps == "-":
+            sys.stdout.write(_format_timestamps(words, "json", text))
+        else:
+            ts_path = Path(args.timestamps)
+            ext = ts_path.suffix.lower().lstrip(".")
+            fmt = ext if ext in ("srt", "vtt") else "json"
+            ts_path.parent.mkdir(parents=True, exist_ok=True)
+            ts_path.write_text(_format_timestamps(words, fmt, text), encoding="utf-8")
 
     dur = len(wav) / tts.SAMPLE_RATE
     rtf = dur / elapsed

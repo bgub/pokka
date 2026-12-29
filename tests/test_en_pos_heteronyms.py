@@ -178,8 +178,8 @@ def test_en_pos_asset_exists_and_within_size_budget():
     size = pos_path.stat().st_size
     assert 100_000 < size <= 1_500_000, f"en_pos.bin.gz size {size:,} bytes exceeds 1.5 MB budget"
     tagger = EnPosTagger.from_file(pos_path)
-    assert len(tagger.classes) >= 40
-    assert len(tagger.weights) > 10_000
+    assert tagger.tag(["She", "read", "the", "book", "."])[1] == "VBD"
+    assert tagger.tag(["I", "read", "books", "every", "morning", "."])[1] == "VBP"
 
 
 def test_misaki_resolution_rules_and_skips():

@@ -251,6 +251,80 @@ extern "C" __global__ void attend_decode(
     finish_gated_attn(result, peak, sum, terms, stats, proj, q_src + (d >> 1u), out, h * 32u + lane, tid);
 }
 
+// Opt-in alignment-head attention capture over `[text_start .. text_start + text_len]`.
+// 1 block (256 threads = 8 warps) per captured head; reads slot = step_state[0], step = step_state[1].
+extern "C" __global__ void attend_align(
+    const __half2 *__restrict__ proj,
+    const float2 *__restrict__ q_norm,
+    const __half2 *__restrict__ keys,
+    float *__restrict__ out,
+    const uint32_t *__restrict__ step_state,
+    uint32_t d,
+    uint32_t kv,
+    uint32_t capacity,
+    uint32_t rotary,
+    uint32_t head,
+    uint32_t text_start,
+    uint32_t text_len,
+    uint32_t accum,
+    float scale,
+    float inv_heads) {
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u, part = tid >> 5u;
+    uint32_t slot = step_state[0];
+    uint32_t step = step_state[1];
+    uint32_t gqa = d / kv;
+    uint32_t kh = head / gqa;
+    uint32_t q_src = head * 32u + lane;
+    uint32_t base = kh * capacity * 32u + lane;
+
+    float2 q = normalized_pair(proj[q_src], q_norm, lane, slot, rotary);
+    q.x *= scale;
+    q.y *= scale;
+
+    float peak = -1e30f;
+    for (uint32_t k = part; k < text_len; k += 8u) {
+        float s = warp_sum(dot2(q, __half22float2(__ldg(keys + base + (text_start + k) * 32u))));
+        peak = fmaxf(peak, s);
+    }
+    __shared__ float scratch[8];
+    if (lane == 0u) scratch[part] = peak;
+    __syncthreads();
+    if (part == 0u) {
+        float m = warp_max(scratch[lane & 7u]);
+        if (lane == 0u) scratch[0] = m;
+    }
+    __syncthreads();
+    float top = scratch[0];
+
+    float sum = 0.0f;
+    for (uint32_t k = part; k < text_len; k += 8u) {
+        float s = warp_sum(dot2(q, __half22float2(__ldg(keys + base + (text_start + k) * 32u))));
+        sum += __expf(s - top);
+    }
+    if (lane == 0u) scratch[part] = sum;
+    __syncthreads();
+    if (part == 0u) {
+        float tot = warp_sum(lane < 8u ? scratch[lane] : 0.0f);
+        if (lane == 0u) scratch[0] = tot;
+    }
+    __syncthreads();
+    float inv_sum = (scratch[0] > 1e-12f) ? (inv_heads / scratch[0]) : 0.0f;
+
+    uint32_t out_base = step * text_len;
+    for (uint32_t k = part; k < text_len; k += 8u) {
+        float s = warp_sum(dot2(q, __half22float2(__ldg(keys + base + (text_start + k) * 32u))));
+        if (lane == 0u) {
+            float w = __expf(s - top) * inv_sum;
+            if (accum == 0u) {
+                out[out_base + k] = w;
+            } else {
+                out[out_base + k] += w;
+            }
+        }
+    }
+}
+
 // Small-row fallback attention (used if prefill rows < 4).
 extern "C" __global__ void attend(
     const __half2 *__restrict__ proj,

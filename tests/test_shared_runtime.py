@@ -75,6 +75,52 @@ def test_native_audio_processing():
     assert trimmer.finish() is None
     with pytest.raises(RuntimeError):
         trimmer.push(silence)
+
+    # Long interior pause (>600 ms default) is capped to max_pause_seconds identically
+    # offline & streaming; custom caps and None (disabled) are honored.
+    long_pause = np.zeros(40_800, dtype=np.float32)  # 1.70 s
+    two_sent = np.concatenate([silence, speech, long_pause, speech, silence])
+    trimmed_two, lead_two, cuts_two = _native.trim_chunk_silence_with_cuts(two_sent)
+    assert lead_two == 4800 - 720
+    assert len(cuts_two) == 1 and (cuts_two[0][1] - cuts_two[0][0]) == 40_800 - 14_400
+    assert len(trimmed_two) == 720 + len(speech) + 14_400 + len(speech) + 1200
+
+    st = _native.Trimmer(0)
+    parts = []
+    for i in range(0, len(two_sent), 7680):
+        out = st.push(two_sent[i : i + 7680])
+        if out is not None:
+            parts.append(out)
+    assert st.trimmed_lead_samples == lead_two
+    assert st.interior_cuts == cuts_two
+    tail = st.finish()
+    if tail is not None:
+        parts.append(tail)
+    np.testing.assert_array_equal(np.concatenate(parts), trimmed_two)
+    assert (
+        abs(
+            st.map_raw_seconds((4800 + 2400 + 40_800) / 24000.0)
+            - (720 + 2400 + 14_400) / 24000.0
+        )
+        < 1e-6
+    )
+
+    # Custom cap (0.4 s) and disabled cap (None)
+    tight, _, tight_cuts = _native.trim_chunk_silence_with_cuts(two_sent, max_pause_seconds=0.4)
+    assert len(tight) == 720 + len(speech) + 9_600 + len(speech) + 1200
+    assert tight_cuts[0][1] - tight_cuts[0][0] == 40_800 - 9_600
+    uncapped, _, no_cuts = _native.trim_chunk_silence_with_cuts(two_sent, max_pause_seconds=None)
+    assert no_cuts == []
+    assert len(uncapped) == 720 + len(speech) + 40_800 + len(speech) + 1200
+    with pytest.raises(ValueError):
+        _native.trim_chunk_silence(two_sent, max_pause_seconds=0.0)
+
+    short_pause = np.zeros(12_000, dtype=np.float32)  # 500 ms
+    short_two = np.concatenate([speech, short_pause, speech])
+    trimmed_short, lead_short, cuts_short = _native.trim_chunk_silence_with_cuts(short_two)
+    assert lead_short == 0 and cuts_short == []
+    np.testing.assert_array_equal(trimmed_short, short_two)
+
     faded = _native.fade(speech, 120)
     assert faded[0] == faded[-1] == 0 and faded[120] == speech[120]
     assert speech[0] == 0.2

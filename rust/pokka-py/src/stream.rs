@@ -1,6 +1,7 @@
 use numpy::PyArray1;
-use pokka_core::{GenParams, GenStats, SilenceStopMonitor};
-use pyo3::types::PyDict;
+use pokka_core::align::{AttentionCapture, LiveWordStream, WordSpan};
+use pokka_core::{filter_silence_stop, GenParams, GenStats, SilenceStopMonitor};
+use pyo3::types::{PyDict, PyList};
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
 use std::sync::{
     mpsc::{sync_channel, Receiver},
@@ -17,38 +18,59 @@ pub struct AudioStream {
     receiver: Option<Mutex<Receiver<Event>>>,
     worker: Option<std::thread::JoinHandle<()>>,
     stats: Option<GenStats>,
+    live_words: Option<LiveWordStream>,
 }
 
 impl AudioStream {
     pub fn start(
-        model: Arc<crate::runtime::Runtime>,
+        model: Arc<pokka_core::Runtime>,
         tokens: Vec<u32>,
         voice: Vec<f32>,
         params: GenParams,
         max_silence_samples: Option<usize>,
+        align: Option<(Vec<WordSpan>, usize)>,
     ) -> Self {
         // Bounded backpressure. Dropping the iterator disconnects the receiver,
         // waking the producer even if it is blocked in send().
         let (tx, rx) = sync_channel(1);
+        let (mut cap, live_words) = match align {
+            Some((spans, audio_offset)) => {
+                let (c, lw) = AttentionCapture::for_live_words(
+                    voice.len() / 32,
+                    tokens.len(),
+                    model.num_layers(),
+                    model.num_heads(),
+                    spans,
+                    audio_offset,
+                );
+                (Some(c), Some(lw))
+            }
+            None => (None, None),
+        };
+        let worker_words = live_words.clone();
         let worker = std::thread::spawn(move || {
             let mut monitor = max_silence_samples.map(SilenceStopMonitor::new);
-            let stats = model.stream(&tokens, &voice, &params, |pcm| {
-                if let Some(mon) = &mut monitor {
-                    if let Some(keep) = mon.check(pcm) {
-                        if keep > 0 {
-                            let _ = tx.send(Event::Audio(pcm[..keep].to_vec()));
-                        }
+            let mut total_samples = 0usize;
+            let stats = model.stream_with_attn(&tokens, &voice, &params, None, cap.as_mut(), |pcm| {
+                let (keep, cont) = filter_silence_stop(&mut monitor, pcm);
+                if !keep.is_empty() {
+                    total_samples += keep.len();
+                    if tx.send(Event::Audio(keep.to_vec())).is_err() {
                         return false;
                     }
                 }
-                tx.send(Event::Audio(pcm.to_vec())).is_ok()
+                cont
             });
+            if let Some(lw) = worker_words {
+                lw.finish(total_samples);
+            }
             let _ = tx.send(Event::Done(stats));
         });
         Self {
             receiver: Some(Mutex::new(rx)),
             worker: Some(worker),
             stats: None,
+            live_words,
         }
     }
 }
@@ -73,6 +95,17 @@ impl AudioStream {
             }
         }
     }
+
+    /// Drain any word timestamps completed since the previous call (empty when alignment is off).
+    fn take_words<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let drained = self
+            .live_words
+            .as_ref()
+            .map(LiveWordStream::drain)
+            .unwrap_or_default();
+        crate::processing::words_to_pylist(py, &drained)
+    }
+
     #[getter]
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         super::stats_to_pydict(

@@ -13,283 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
-// ============================================================================
-// Pure-Rust ByteLevel BPE Tokenizer (loads HuggingFace tokenizer-v5.json)
-// ============================================================================
-
-#[derive(Deserialize)]
-struct HfTokenizerJson {
-    #[serde(default)]
-    added_tokens: Vec<HfAddedToken>,
-    model: HfBpeModel,
-}
-
-#[derive(Deserialize)]
-struct HfAddedToken {
-    id: u32,
-    content: String,
-}
-
-#[derive(Deserialize)]
-struct HfBpeModel {
-    vocab: HashMap<String, u32>,
-    #[serde(default)]
-    merges: Vec<serde_json::Value>,
-}
-
-/// GPT-2 ByteLevel mapping: maps every byte 0..=255 to a printable Unicode scalar.
-fn build_byte_to_unicode() -> [char; 256] {
-    let mut bs: Vec<u32> = Vec::with_capacity(256);
-    for b in b'!'..=b'~' {
-        bs.push(b as u32);
-    }
-    for b in 0xA1u32..=0xACu32 {
-        bs.push(b);
-    }
-    for b in 0xAEu32..=0xFFu32 {
-        bs.push(b);
-    }
-    let mut cs = bs.clone();
-    let mut n = 0u32;
-    for b in 0u32..256 {
-        if !bs.contains(&b) {
-            bs.push(b);
-            cs.push(256 + n);
-            n += 1;
-        }
-    }
-    let mut table = ['\0'; 256];
-    for (b, c) in bs.into_iter().zip(cs) {
-        table[b as usize] = char::from_u32(c).unwrap();
-    }
-    table
-}
-
-// Unicode Alphabetic includes combining marks. ByteLevel uses General_Category=L.
-fn is_letter(c: char) -> bool {
-    use unicode_general_category::{get_general_category, GeneralCategory::*};
-    matches!(
-        get_general_category(c),
-        UppercaseLetter | LowercaseLetter | TitlecaseLetter | ModifierLetter | OtherLetter
-    )
-}
-
-/// GPT-2 ByteLevel pre-tokenization (pure Rust, zero regex crate needed!):
-/// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
-fn gpt2_pretokenize(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        let rest = &text[i..];
-
-        // 1. Contractions ('s, 't, 're, 've, 'm, 'll, 'd)
-        if rest.starts_with('\'') {
-            let mut matched = 0usize;
-            for pat in ["'re", "'ve", "'ll", "'s", "'t", "'m", "'d"] {
-                if rest.starts_with(pat) {
-                    matched = pat.len();
-                    break;
-                }
-            }
-            if matched > 0 {
-                out.push(&text[i..i + matched]);
-                i += matched;
-                continue;
-            }
-        }
-
-        // Peek first char (and second if first is ASCII space)
-        let mut chars = rest.char_indices();
-        let (_, c0) = chars.next().unwrap();
-
-        // Optional single leading space before letters / numbers / symbols
-        let (has_lead_space, lead_len, first_after) = if c0 == ' ' {
-            if let Some((idx1, c1)) = chars.next() {
-                if !c1.is_whitespace() {
-                    (true, idx1, Some(c1))
-                } else {
-                    (false, 0, None)
-                }
-            } else {
-                (false, 0, None)
-            }
-        } else {
-            (false, 0, Some(c0))
-        };
-
-        if let Some(ch) = first_after {
-            let start = i;
-            let mut cur = i + lead_len;
-            if is_letter(ch) {
-                while cur < len {
-                    let c = text[cur..].chars().next().unwrap();
-                    if is_letter(c) {
-                        cur += c.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                out.push(&text[start..cur]);
-                i = cur;
-                continue;
-            } else if ch.is_numeric() {
-                while cur < len {
-                    let c = text[cur..].chars().next().unwrap();
-                    if c.is_numeric() {
-                        cur += c.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                out.push(&text[start..cur]);
-                i = cur;
-                continue;
-            } else if !ch.is_whitespace() {
-                while cur < len {
-                    let c = text[cur..].chars().next().unwrap();
-                    if !c.is_whitespace() && !is_letter(c) && !c.is_numeric() {
-                        cur += c.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                out.push(&text[start..cur]);
-                i = cur;
-                continue;
-            } else if has_lead_space {
-                // unreachable
-            }
-        }
-
-        // Whitespace run: `\s+(?!\S)|\s+`
-        let start = i;
-        let mut ws_end = i;
-        let mut last_ws_start = i;
-        while ws_end < len {
-            let c = text[ws_end..].chars().next().unwrap();
-            if c.is_whitespace() {
-                last_ws_start = ws_end;
-                ws_end += c.len_utf8();
-            } else {
-                break;
-            }
-        }
-        if ws_end < len && last_ws_start > start {
-            out.push(&text[start..last_ws_start]);
-            i = last_ws_start;
-        } else {
-            out.push(&text[start..ws_end]);
-            i = ws_end;
-        }
-    }
-    out
-}
-
-pub struct BpeTokenizer {
-    vocab: HashMap<String, u32>,
-    merges: HashMap<(String, String), usize>,
-    byte_enc: [char; 256],
-}
-
-impl BpeTokenizer {
-    pub fn from_json_str(json_str: &str) -> Result<Self, String> {
-        let raw: HfTokenizerJson =
-            serde_json::from_str(json_str).map_err(|e| format!("Invalid tokenizer json: {e}"))?;
-        let mut vocab = raw.model.vocab;
-        for at in raw.added_tokens {
-            vocab.insert(at.content, at.id);
-        }
-        let mut merges = HashMap::with_capacity(raw.model.merges.len());
-        for (rank, m) in raw.model.merges.into_iter().enumerate() {
-            if let Some(s) = m.as_str() {
-                if let Some((a, b)) = s.split_once(' ') {
-                    merges.insert((a.to_string(), b.to_string()), rank);
-                }
-            } else if let Some(arr) = m.as_array() {
-                if arr.len() == 2 {
-                    if let (Some(a), Some(b)) = (arr[0].as_str(), arr[1].as_str()) {
-                        merges.insert((a.to_string(), b.to_string()), rank);
-                    }
-                }
-            }
-        }
-        Ok(Self {
-            vocab,
-            merges,
-            byte_enc: build_byte_to_unicode(),
-        })
-    }
-
-    pub fn token_to_id(&self, tok: &str) -> Option<u32> {
-        self.vocab.get(tok).copied()
-    }
-
-    fn bpe_word(&self, token: &str) -> Vec<String> {
-        let mut word: Vec<String> = token.chars().map(|c| c.to_string()).collect();
-        if word.len() <= 1 {
-            return word;
-        }
-        loop {
-            let mut best_rank = usize::MAX;
-            let mut best_idx = usize::MAX;
-            for i in 0..word.len() - 1 {
-                if let Some(&r) = self.merges.get(&(word[i].clone(), word[i + 1].clone())) {
-                    if r < best_rank {
-                        best_rank = r;
-                        best_idx = i;
-                    }
-                }
-            }
-            if best_idx == usize::MAX {
-                break;
-            }
-            let a = word[best_idx].clone();
-            let b = word[best_idx + 1].clone();
-            let merged = format!("{a}{b}");
-            let mut next = Vec::with_capacity(word.len());
-            let mut i = 0;
-            while i < word.len() {
-                if i + 1 < word.len() && word[i] == a && word[i + 1] == b {
-                    next.push(merged.clone());
-                    i += 2;
-                } else {
-                    next.push(word[i].clone());
-                    i += 1;
-                }
-            }
-            word = next;
-            if word.len() <= 1 {
-                break;
-            }
-        }
-        word
-    }
-
-    /// Encode plain literal text (no special token expansion) into BPE token IDs.
-    pub fn encode_literal(&self, text: &str) -> Vec<u32> {
-        if text.is_empty() {
-            return Vec::new();
-        }
-        let nfc: String = text.nfc().collect();
-        let mut ids = Vec::new();
-        for piece in gpt2_pretokenize(&nfc) {
-            let encoded: String = piece
-                .as_bytes()
-                .iter()
-                .map(|&b| self.byte_enc[b as usize])
-                .collect();
-            for sub in self.bpe_word(&encoded) {
-                if let Some(&id) = self.vocab.get(&sub) {
-                    ids.push(id);
-                }
-            }
-        }
-        ids
-    }
-}
+pub use crate::bpe::BpeTokenizer;
 
 // ============================================================================
 // Compact flat-arena sorted dictionaries + Pokka v5 Frontend
@@ -953,13 +677,20 @@ impl PokkaFrontend {
         Some(ids)
     }
 
-    fn encode_en(&self, norm: &str, variety: Option<&str>) -> Vec<u32> {
+    fn encode_en(
+        &self,
+        norm: &str,
+        variety: Option<&str>,
+        tok_offset: usize,
+        mut spans: Option<&mut Vec<crate::align::WordSpan>>,
+    ) -> Vec<u32> {
         let Some(lex) = self.en_dict(variety) else {
-            return self.tokenizer.encode_literal(norm);
+            return self.tokenizer.encode_literal_opt(norm, tok_offset, 0, spans);
         };
 
         let items = tokenize_latin_items(norm, false);
         let n = items.len();
+        let norm_base = norm.as_ptr() as usize;
 
         // Lazy POS tagging: ONLY load and run `en_pos` when at least one token
         // in the sentence has a POS-resolvable heteronym entry (0.00 ms otherwise).
@@ -996,28 +727,30 @@ impl PokkaFrontend {
         };
 
         let mut out_ids = Vec::new();
-        let mut lit_buf = String::new();
+        let mut lit = LiteralBuf::default();
         let mut i = 0;
-
-        let flush_lit = |buf: &mut String, out: &mut Vec<u32>| {
-            if !buf.is_empty() {
-                out.extend(self.tokenizer.encode_literal(buf));
-                buf.clear();
-            }
-        };
+        let space_id = self.tokenizer.encode_literal(" ").into_iter().next();
 
         while i < n {
             let tok = items[i];
+            let tok_byte = tok.as_ptr() as usize - norm_base;
             if let Some((word, raw_ipa)) = split_inline_override(tok) {
                 if let Some(ipa) = self.canonicalize_en_ipa(raw_ipa) {
                     let p_ids = self.en_ipa_to_ids(&ipa);
                     if !p_ids.is_empty() {
-                        emit_phon_with_space(self, &mut lit_buf, &p_ids, &mut out_ids);
+                        let t0 = lit.emit_phon(
+                            &self.tokenizer,
+                            &p_ids,
+                            &mut out_ids,
+                            tok_offset,
+                            spans.as_deref_mut(),
+                        );
+                        push_span(spans.as_deref_mut(), word, t0, tok_offset + out_ids.len(), tok_byte, tok_byte + tok.len());
                         i += 1;
                         continue;
                     }
                 }
-                lit_buf.push_str(word);
+                lit.push(word, tok_byte);
                 i += 1;
                 continue;
             }
@@ -1037,7 +770,46 @@ impl PokkaFrontend {
                             let phrase: String = span.concat();
                             if let Some(ipa) = lex.multi.get(&phrase.to_lowercase()) {
                                 let p_ids = self.en_ipa_to_ids(ipa);
-                                emit_phon_with_space(self, &mut lit_buf, &p_ids, &mut out_ids);
+                                let t0 = lit.emit_phon(
+                                    &self.tokenizer,
+                                    &p_ids,
+                                    &mut out_ids,
+                                    tok_offset,
+                                    spans.as_deref_mut(),
+                                );
+                                if let Some(svec) = spans.as_deref_mut() {
+                                    let words: Vec<&str> =
+                                        (0..span.len()).step_by(2).map(|j| span[j]).collect();
+                                    let parts: Vec<(usize, usize)> = if let Some(sid) = space_id {
+                                        let mut res = Vec::new();
+                                        let mut cur = 0usize;
+                                        for (pi, &pid) in p_ids.iter().enumerate() {
+                                            if pid == sid {
+                                                if pi > cur {
+                                                    res.push((t0 + cur, t0 + pi));
+                                                }
+                                                cur = pi + 1;
+                                            }
+                                        }
+                                        if p_ids.len() > cur {
+                                            res.push((t0 + cur, t0 + p_ids.len()));
+                                        }
+                                        res
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    if parts.len() == words.len() {
+                                        for (w, (ts, te)) in words.into_iter().zip(parts) {
+                                            let wb = w.as_ptr() as usize - norm_base;
+                                            push_span(Some(svec), w, ts, te, wb, wb + w.len());
+                                        }
+                                    } else {
+                                        let last_w = span[span.len() - 1];
+                                        let end_byte =
+                                            (last_w.as_ptr() as usize - norm_base) + last_w.len();
+                                        push_span(Some(svec), &phrase, t0, tok_offset + out_ids.len(), tok_byte, end_byte);
+                                    }
+                                }
                                 i = end_idx;
                                 matched_multi = true;
                                 break;
@@ -1064,16 +836,25 @@ impl PokkaFrontend {
 
                 if let Some(ipa) = self.lookup_en_word(tok, lex, pos_tag, next_word) {
                     let p_ids = self.en_ipa_to_ids(&ipa);
-                    emit_phon_with_space(self, &mut lit_buf, &p_ids, &mut out_ids);
+                    let t0 = lit.emit_phon(
+                        &self.tokenizer,
+                        &p_ids,
+                        &mut out_ids,
+                        tok_offset,
+                        spans.as_deref_mut(),
+                    );
+                    if !p_ids.is_empty() {
+                        push_span(spans.as_deref_mut(), tok, t0, tok_offset + out_ids.len(), tok_byte, tok_byte + tok.len());
+                    }
                 } else {
-                    lit_buf.push_str(tok);
+                    lit.push(tok, tok_byte);
                 }
             } else {
-                lit_buf.push_str(tok);
+                lit.push(tok, tok_byte);
             }
             i += 1;
         }
-        flush_lit(&mut lit_buf, &mut out_ids);
+        lit.flush(&self.tokenizer, &mut out_ids, tok_offset, spans);
         out_ids
     }
 
@@ -1134,22 +915,36 @@ impl PokkaFrontend {
         None
     }
 
-    fn encode_fr(&self, norm: &str) -> Vec<u32> {
+    fn encode_fr(
+        &self,
+        norm: &str,
+        tok_offset: usize,
+        mut spans: Option<&mut Vec<crate::align::WordSpan>>,
+    ) -> Vec<u32> {
         let Some(lex) = self.fr_ipa() else {
-            return self.tokenizer.encode_literal(norm);
+            return self.tokenizer.encode_literal_opt(norm, tok_offset, 0, spans);
         };
         let items = tokenize_latin_items(norm, true);
+        let norm_base = norm.as_ptr() as usize;
         let mut out_ids = Vec::new();
-        let mut lit_buf = String::new();
+        let mut lit = LiteralBuf::default();
         for tok in items {
+            let tok_byte = tok.as_ptr() as usize - norm_base;
             if let Some((word, raw_ipa)) = split_inline_override(tok) {
                 if let Some(p_ids) = self.canonicalize_fr_ipa(raw_ipa) {
                     if !p_ids.is_empty() {
-                        emit_phon_with_space(self, &mut lit_buf, &p_ids, &mut out_ids);
+                        let t0 = lit.emit_phon(
+                            &self.tokenizer,
+                            &p_ids,
+                            &mut out_ids,
+                            tok_offset,
+                            spans.as_deref_mut(),
+                        );
+                        push_span(spans.as_deref_mut(), word, t0, tok_offset + out_ids.len(), tok_byte, tok_byte + tok.len());
                         continue;
                     }
                 }
-                lit_buf.push_str(word);
+                lit.push(word, tok_byte);
                 continue;
             }
             if tok.chars().next().is_some_and(char::is_alphabetic) {
@@ -1163,22 +958,32 @@ impl PokkaFrontend {
                         }
                     }
                     if !p_ids.is_empty() {
-                        emit_phon_with_space(self, &mut lit_buf, &p_ids, &mut out_ids);
+                        let t0 = lit.emit_phon(
+                            &self.tokenizer,
+                            &p_ids,
+                            &mut out_ids,
+                            tok_offset,
+                            spans.as_deref_mut(),
+                        );
+                        push_span(spans.as_deref_mut(), tok, t0, tok_offset + out_ids.len(), tok_byte, tok_byte + tok.len());
                         continue;
                     }
                 }
             }
-            lit_buf.push_str(tok);
+            lit.push(tok, tok_byte);
         }
-        if !lit_buf.is_empty() {
-            out_ids.extend(self.tokenizer.encode_literal(&lit_buf));
-        }
+        lit.flush(&self.tokenizer, &mut out_ids, tok_offset, spans);
         out_ids
     }
 
-    fn encode_ru(&self, norm: &str) -> Vec<u32> {
+    fn encode_ru(
+        &self,
+        norm: &str,
+        tok_offset: usize,
+        mut spans: Option<&mut Vec<crate::align::WordSpan>>,
+    ) -> Vec<u32> {
         let Some(stress) = self.ru_stress() else {
-            return self.tokenizer.encode_literal(norm);
+            return self.tokenizer.encode_literal_opt(norm, tok_offset, 0, spans);
         };
         static RU_PIECE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
         let re = RU_PIECE_RE.get_or_init(|| {
@@ -1188,11 +993,13 @@ impl PokkaFrontend {
         let mut ids = Vec::new();
         for m in re.find_iter(norm) {
             let piece = m.as_str();
+            let piece_byte = m.start();
             let (lead, word) = if let Some(rest) = piece.strip_prefix(' ') {
                 (" ", rest)
             } else {
                 ("", piece)
             };
+            let word_byte = piece_byte + lead.len();
             if let Some(first) = word.chars().next() {
                 if first.is_alphabetic()
                     && !word.contains('\u{0301}')
@@ -1204,6 +1011,7 @@ impl PokkaFrontend {
                         if idx < wchars.len() {
                             let stressed_vowel = format!("{}\u{0301}", wchars[idx]);
                             if let Some(sv_id) = self.tokenizer.token_to_id(&stressed_vowel) {
+                                let t0 = tok_offset + ids.len();
                                 let mut pref = String::from(lead);
                                 for &c in &wchars[..idx] {
                                     pref.push(c);
@@ -1216,28 +1024,74 @@ impl PokkaFrontend {
                                 if !suf.is_empty() {
                                     ids.extend(self.tokenizer.encode_literal(&suf));
                                 }
+                                let t1 = tok_offset + ids.len();
+                                if t1 > t0 {
+                                    push_span(spans.as_deref_mut(), word, t0, t1, word_byte, word_byte + word.len());
+                                }
                                 continue;
                             }
                         }
                     }
                 }
             }
-            ids.extend(self.tokenizer.encode_literal(piece));
+            let piece_ids = self.tokenizer.encode_literal_opt(
+                piece,
+                tok_offset + ids.len(),
+                piece_byte,
+                spans.as_deref_mut(),
+            );
+            ids.extend(piece_ids);
         }
         ids
     }
 
-    fn encode_ko(&self, norm: &str) -> Vec<u32> {
+    fn encode_ko(
+        &self,
+        norm: &str,
+        tok_offset: usize,
+        mut spans: Option<&mut Vec<crate::align::WordSpan>>,
+    ) -> Vec<u32> {
         let mut ids = Vec::new();
-        let mut lit = String::new();
+        let mut lit = LiteralBuf::default();
+        // Track current Hangul word span (contiguous Hangul characters)
+        let mut ko_word = String::new();
+        let mut ko_byte = 0usize;
+        let mut ko_tok_start = 0usize;
+
+        let flush_ko_word = |kw: &mut String,
+                             kb: usize,
+                             kt0: usize,
+                             kt1: usize,
+                             sp: Option<&mut Vec<crate::align::WordSpan>>| {
+            if !kw.is_empty() {
+                if kt1 > kt0 {
+                    push_span(sp, kw, kt0, kt1, kb, kb + kw.len());
+                }
+                kw.clear();
+            }
+        };
+
         // Decompose only Hangul. NFKD on the whole string also rewrites
         // code-switched Latin text and full-width punctuation.
-        for ch in norm.chars() {
+        for (byte_idx, ch) in norm.char_indices() {
             if !matches!(ch, '가'..='힣' | 'ᄀ'..='ᄒ' | 'ᅡ'..='ᅵ' | 'ᆨ'..='ᇂ' | 'ㄱ'..='ㅣ')
             {
-                lit.push(ch);
+                flush_ko_word(
+                    &mut ko_word,
+                    ko_byte,
+                    ko_tok_start,
+                    tok_offset + ids.len(),
+                    spans.as_deref_mut(),
+                );
+                lit.push_char(ch, byte_idx);
                 continue;
             }
+            lit.flush(&self.tokenizer, &mut ids, tok_offset, spans.as_deref_mut());
+            if ko_word.is_empty() {
+                ko_byte = byte_idx;
+                ko_tok_start = tok_offset + ids.len();
+            }
+            ko_word.push(ch);
             for c in std::iter::once(ch).nfkd() {
                 let role = match c as u32 {
                     0x1100..=0x1112 => Some("L"),
@@ -1246,21 +1100,22 @@ impl PokkaFrontend {
                     _ => None,
                 };
                 if let Some(r) = role {
-                    if !lit.is_empty() {
-                        ids.extend(self.tokenizer.encode_literal(&lit));
-                        lit.clear();
-                    }
                     if let Some(id) = self.tokenizer.token_to_id(&format!("<ko:{r}:{c}>")) {
                         ids.push(id);
                     }
                 } else {
-                    lit.push(c);
+                    lit.push_char(c, byte_idx);
                 }
             }
         }
-        if !lit.is_empty() {
-            ids.extend(self.tokenizer.encode_literal(&lit));
-        }
+        flush_ko_word(
+            &mut ko_word,
+            ko_byte,
+            ko_tok_start,
+            tok_offset + ids.len(),
+            spans.as_deref_mut(),
+        );
+        lit.flush(&self.tokenizer, &mut ids, tok_offset, spans);
         ids
     }
 
@@ -1278,7 +1133,7 @@ impl PokkaFrontend {
     pub fn encode_japanese<E>(
         &self,
         text: &str,
-        read: impl FnMut(&str) -> Result<Vec<String>, E>,
+        read: impl FnMut(&str) -> Result<Vec<crate::readings::Reading>, E>,
     ) -> Result<Vec<u32>, E> {
         let norm = self.normalize("ja", text, None);
         let mut ids: Vec<_> = self
@@ -1290,8 +1145,38 @@ impl PokkaFrontend {
         Ok(ids)
     }
 
-    /// Encode text into Pokka v5 token IDs (`[<|lang:XX|>, optional <|var:YY|>, ...]`).
-    pub fn encode(&self, language: &str, text: &str, variety: Option<&str>) -> Vec<u32> {
+    /// Japanese encoding with per-span word offsets mapped back onto `text`.
+    pub fn encode_japanese_with_spans<E>(
+        &self,
+        text: &str,
+        read: impl FnMut(&str) -> Result<Vec<crate::readings::Reading>, E>,
+    ) -> Result<(Vec<u32>, Vec<crate::align::WordSpan>), E> {
+        let intone::Normalized { text: norm, spans } =
+            crate::normalizer::normalize_text_with_spans(text, "ja", None);
+        let mut ids: Vec<_> = self
+            .tokenizer
+            .token_to_id("<|lang:ja|>")
+            .into_iter()
+            .collect();
+        let prefix_len = ids.len();
+        let mut words = Vec::new();
+        ids.extend(crate::readings::japanese_with_spans(
+            &self.tokenizer,
+            &norm,
+            read,
+            prefix_len,
+            Some(&mut words),
+        )?);
+        let spans = crate::align::words_in_raw(text, &words, &spans);
+        Ok((ids, spans))
+    }
+
+    fn resolve_lang_prefix<'a>(
+        &self,
+        language: &'a str,
+        text: &str,
+        variety: Option<&'a str>,
+    ) -> (&'a str, Option<&'a str>, Vec<u32>) {
         let lang = if language == "auto" {
             detect_language(text)
         } else {
@@ -1311,23 +1196,74 @@ impl PokkaFrontend {
                 ids.push(vid);
             }
         }
+        (lang, variety, ids)
+    }
 
+    fn encode_body(
+        &self,
+        lang: &str,
+        norm: &str,
+        variety: Option<&str>,
+        prefix_len: usize,
+        spans: Option<&mut Vec<crate::align::WordSpan>>,
+    ) -> Vec<u32> {
+        match lang {
+            "en" => self.encode_en(norm, variety, prefix_len, spans),
+            "fr" => self.encode_fr(norm, prefix_len, spans),
+            "ru" => self.encode_ru(norm, prefix_len, spans),
+            "ko" => self.encode_ko(norm, prefix_len, spans),
+            "zh" => crate::readings::encode_with_spans(
+                &self.tokenizer,
+                lang,
+                norm,
+                self.zh_phrases(),
+                prefix_len,
+                spans,
+            ),
+            "yue" => crate::readings::encode_with_spans(
+                &self.tokenizer,
+                lang,
+                norm,
+                None,
+                prefix_len,
+                spans,
+            ),
+            _ => self.tokenizer.encode_literal_opt(norm, prefix_len, 0, spans),
+        }
+    }
+
+    /// Encode text into Pokka v5 token IDs (`[<|lang:XX|>, optional <|var:YY|>, ...]`).
+    pub fn encode(&self, language: &str, text: &str, variety: Option<&str>) -> Vec<u32> {
+        let (lang, variety, mut ids) = self.resolve_lang_prefix(language, text, variety);
         let norm = self.normalize(lang, text, variety);
         if norm.is_empty() {
             return ids;
         }
-
-        let body = match lang {
-            "en" => self.encode_en(&norm, variety),
-            "fr" => self.encode_fr(&norm),
-            "ru" => self.encode_ru(&norm),
-            "ko" => self.encode_ko(&norm),
-            "zh" => crate::readings::encode(&self.tokenizer, lang, &norm, self.zh_phrases()),
-            "yue" => crate::readings::encode(&self.tokenizer, lang, &norm, None),
-            _ => self.tokenizer.encode_literal(&norm),
-        };
-        ids.extend(body);
+        let prefix_len = ids.len();
+        ids.extend(self.encode_body(lang, &norm, variety, prefix_len, None));
         ids
+    }
+
+    /// Encode text into Pokka v5 token IDs along with the words of `text`, as written before
+    /// normalization, and the tokens that say them.
+    /// Produces bit-for-bit identical token IDs to [`Self::encode`].
+    pub fn encode_with_spans(
+        &self,
+        language: &str,
+        text: &str,
+        variety: Option<&str>,
+    ) -> (Vec<u32>, Vec<crate::align::WordSpan>) {
+        let (lang, variety, mut ids) = self.resolve_lang_prefix(language, text, variety);
+        let intone::Normalized { text: norm, spans } =
+            crate::normalizer::normalize_text_with_spans(text, lang, variety);
+        if norm.is_empty() {
+            return (ids, Vec::new());
+        }
+        let prefix_len = ids.len();
+        let mut words = Vec::new();
+        ids.extend(self.encode_body(lang, &norm, variety, prefix_len, Some(&mut words)));
+        let spans = crate::align::words_in_raw(text, &words, &spans);
+        (ids, spans)
     }
 
     /// Split long text into natural per-sentence `<= max_tokens` chunks (protecting abbreviations).
@@ -1347,27 +1283,82 @@ impl PokkaFrontend {
     }
 }
 
-fn emit_phon_with_space(
-    fe: &PokkaFrontend,
-    lit_buf: &mut String,
-    p_ids: &[u32],
-    out_ids: &mut Vec<u32>,
+fn push_span(
+    spans: Option<&mut Vec<crate::align::WordSpan>>,
+    word: &str,
+    tok_start: usize,
+    tok_end: usize,
+    char_start: usize,
+    char_end: usize,
 ) {
-    if lit_buf == " " {
-        lit_buf.clear();
-        out_ids.extend(fe.tokenizer.encode_literal(" "));
-    } else if lit_buf.ends_with(' ') {
-        lit_buf.pop();
-        if !lit_buf.is_empty() {
-            out_ids.extend(fe.tokenizer.encode_literal(lit_buf));
-            lit_buf.clear();
-        }
-        out_ids.extend(fe.tokenizer.encode_literal(" "));
-    } else if !lit_buf.is_empty() {
-        out_ids.extend(fe.tokenizer.encode_literal(lit_buf));
-        lit_buf.clear();
+    if let Some(svec) = spans {
+        svec.push(crate::align::WordSpan {
+            word: word.to_string(),
+            tok_start,
+            tok_end,
+            char_start,
+            char_end,
+        });
     }
-    out_ids.extend_from_slice(p_ids);
+}
+
+#[derive(Default)]
+struct LiteralBuf {
+    buf: String,
+    start_byte: usize,
+}
+
+impl LiteralBuf {
+    fn push(&mut self, s: &str, byte_off: usize) {
+        if self.buf.is_empty() {
+            self.start_byte = byte_off;
+        }
+        self.buf.push_str(s);
+    }
+
+    fn push_char(&mut self, ch: char, byte_off: usize) {
+        if self.buf.is_empty() {
+            self.start_byte = byte_off;
+        }
+        self.buf.push(ch);
+    }
+
+    fn flush(
+        &mut self,
+        tok: &BpeTokenizer,
+        out_ids: &mut Vec<u32>,
+        tok_offset: usize,
+        spans: Option<&mut Vec<crate::align::WordSpan>>,
+    ) {
+        if !self.buf.is_empty() {
+            let ids = tok.encode_literal_opt(&self.buf, tok_offset + out_ids.len(), self.start_byte, spans);
+            out_ids.extend(ids);
+            self.buf.clear();
+        }
+    }
+
+    fn emit_phon(
+        &mut self,
+        tok: &BpeTokenizer,
+        p_ids: &[u32],
+        out_ids: &mut Vec<u32>,
+        tok_offset: usize,
+        spans: Option<&mut Vec<crate::align::WordSpan>>,
+    ) -> usize {
+        if self.buf == " " {
+            self.buf.clear();
+            out_ids.extend(tok.encode_literal(" "));
+        } else if self.buf.ends_with(' ') {
+            self.buf.pop();
+            self.flush(tok, out_ids, tok_offset, spans);
+            out_ids.extend(tok.encode_literal(" "));
+        } else {
+            self.flush(tok, out_ids, tok_offset, spans);
+        }
+        let t0 = tok_offset + out_ids.len();
+        out_ids.extend_from_slice(p_ids);
+        t0
+    }
 }
 
 fn en_possessive_suffix(stem_ipa: &str) -> &'static str {
@@ -1425,462 +1416,7 @@ pub fn detect_language(text: &str) -> &'static str {
     crate::language::detect(text).unwrap_or("en")
 }
 
-/// Apply short half-cosine fade at chunk boundaries to avoid clicks.
-pub fn apply_edge_fade(pcm: &mut [f32], fade_samples: usize) {
-    let n = pcm.len();
-    let k = fade_samples.min(n / 4);
-    if k <= 1 {
-        return;
-    }
-    for i in 0..k {
-        let ramp = 0.5 - 0.5 * (std::f32::consts::PI * (i as f32) / ((k - 1) as f32)).cos();
-        pcm[i] *= ramp;
-        pcm[n - 1 - i] *= ramp;
-    }
-}
-
-pub fn apply_fade_in(pcm: &mut [f32], fade_samples: usize) {
-    let k = fade_samples.min(pcm.len() / 4);
-    if k <= 1 {
-        return;
-    }
-    for (i, sample) in pcm.iter_mut().take(k).enumerate() {
-        let ramp = 0.5 - 0.5 * (std::f32::consts::PI * (i as f32) / ((k - 1) as f32)).cos();
-        *sample *= ramp;
-    }
-}
-
-fn apply_fade_out(pcm: &mut [f32], fade_samples: usize) {
-    let n = pcm.len();
-    let k = fade_samples.min(n / 4);
-    if k <= 1 {
-        return;
-    }
-    for i in 0..k {
-        let ramp = 0.5 - 0.5 * (std::f32::consts::PI * (i as f32) / ((k - 1) as f32)).cos();
-        pcm[n - 1 - i] *= ramp;
-    }
-}
-
-/// Trim dead leading and trailing silence from a synthesized 24 kHz chunk while keeping soft cushions.
-pub fn trim_chunk_silence(pcm: &[f32]) -> Vec<f32> {
-    const HOP: usize = 240; // 10 ms at 24 kHz
-    const LEAD_PAD: usize = 720; // 30 ms
-    const TRAIL_PAD: usize = 1200; // 50 ms
-    const ABS_THR: f32 = 0.005;
-    const REL_THR: f32 = 0.015;
-
-    let n = pcm.len();
-    let n_frames = n / HOP;
-    if n_frames == 0 {
-        return pcm.to_vec();
-    }
-    let mut rms = Vec::with_capacity(n_frames);
-    let mut peak = 0.0f32;
-    for f in 0..n_frames {
-        let sl = &pcm[f * HOP..(f + 1) * HOP];
-        let mut s = 0.0f32;
-        for &x in sl {
-            s += x * x;
-        }
-        let r = (s / HOP as f32).sqrt();
-        if r > peak {
-            peak = r;
-        }
-        rms.push(r);
-    }
-    let thr = ABS_THR.max(peak * REL_THR);
-    let first = match rms.iter().position(|&r| r > thr) {
-        Some(idx) => idx,
-        None => return pcm.to_vec(),
-    };
-    let last = rms.iter().rposition(|&r| r > thr).unwrap_or(first);
-    let start = (first * HOP).saturating_sub(LEAD_PAD);
-    let end = ((last + 1) * HOP + TRAIL_PAD).min(n);
-    if start >= end {
-        return pcm.to_vec();
-    }
-    pcm[start..end].to_vec()
-}
-
-/// VAD-trim dead air and long internal pauses from a 24 kHz reference clip, packing up to
-/// `max_samples` of active speech with smooth 10 ms crossfades between retained segments.
-/// Short clips (`<= 0.5 s`) and all-silent inputs are returned verbatim (capped to `max_samples`).
-pub fn vad_pack_voice(pcm: &[f32], max_samples: usize) -> Vec<f32> {
-    const WIN: usize = 600; // 25 ms at 24 kHz
-    const HOP: usize = 240; // 10 ms at 24 kHz
-    const MIN_VAD_SAMPLES: usize = 12_000; // 0.5 s
-    const PAD_FRAMES: usize = 12; // 120 ms cushion around active speech
-    const FADE_SAMPLES: usize = 240; // 10 ms crossfade between segments
-
-    if pcm.is_empty() || max_samples == 0 {
-        return Vec::new();
-    }
-    if pcm.len() <= MIN_VAD_SAMPLES || pcm.len() <= WIN {
-        return pcm[..pcm.len().min(max_samples)].to_vec();
-    }
-
-    let n_frames = 1 + (pcm.len() - WIN) / HOP;
-    let mut rms = Vec::with_capacity(n_frames);
-    for f in 0..n_frames {
-        let sl = &pcm[f * HOP..f * HOP + WIN];
-        let mut s = 0.0f32;
-        for &x in sl {
-            s += x * x;
-        }
-        rms.push((s / WIN as f32).sqrt());
-    }
-
-    let mut sorted = rms.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let p95 = sorted[((n_frames - 1) * 95) / 100];
-    let thr = 0.008f32.max(0.08 * p95);
-
-    let mut keep = vec![false; n_frames];
-    let mut any_active = false;
-    for (f, &r) in rms.iter().enumerate() {
-        if r > thr {
-            any_active = true;
-            let lo = f.saturating_sub(PAD_FRAMES);
-            let hi = (f + PAD_FRAMES + 1).min(n_frames);
-            for slot in &mut keep[lo..hi] {
-                *slot = true;
-            }
-        }
-    }
-    if !any_active {
-        return pcm[..pcm.len().min(max_samples)].to_vec();
-    }
-
-    let mut out: Vec<f32> = Vec::with_capacity(pcm.len().min(max_samples));
-    let mut i = 0;
-    while i < n_frames && out.len() < max_samples {
-        if !keep[i] {
-            i += 1;
-            continue;
-        }
-        let mut j = i;
-        while j < n_frames && keep[j] {
-            j += 1;
-        }
-        let s0 = i * HOP;
-        let s1 = ((j - 1) * HOP + WIN).min(pcm.len());
-        let seg = &pcm[s0..s1];
-        if out.is_empty() {
-            let take = seg.len().min(max_samples);
-            out.extend_from_slice(&seg[..take]);
-        } else {
-            let fade = FADE_SAMPLES.min(out.len()).min(seg.len());
-            if fade > 1 {
-                let base = out.len() - fade;
-                for k in 0..fade {
-                    let w = k as f32 / (fade - 1) as f32;
-                    out[base + k] = out[base + k] * (1.0 - w) + seg[k] * w;
-                }
-                let rem = max_samples.saturating_sub(out.len());
-                let take = (seg.len() - fade).min(rem);
-                out.extend_from_slice(&seg[fade..fade + take]);
-            } else {
-                let rem = max_samples.saturating_sub(out.len());
-                let take = seg.len().min(rem);
-                out.extend_from_slice(&seg[..take]);
-            }
-        }
-        i = j;
-    }
-    if out.is_empty() {
-        return pcm[..pcm.len().min(max_samples)].to_vec();
-    }
-    out
-}
-
-/// Zero-latency streaming silence trimmer for a single synthesized chunk.
-/// Drops leading dead air (keeping a 30 ms onset cushion) and holds only trailing silence
-/// until either speech resumes (flushed verbatim) or the chunk ends (trimmed to 50 ms + fade-out).
-pub struct StreamSilenceTrimmer {
-    fade_samples: usize,
-    started: bool,
-    lead_ring: Vec<f32>,
-    pending_tail: Vec<f32>,
-}
-
-impl StreamSilenceTrimmer {
-    const HOP: usize = 240;
-    const LEAD_PAD: usize = 720;
-    const TRAIL_PAD: usize = 1200;
-    const THR: f32 = 0.005;
-
-    pub fn new(fade_samples: usize) -> Self {
-        Self {
-            fade_samples,
-            started: false,
-            lead_ring: Vec::new(),
-            pending_tail: Vec::new(),
-        }
-    }
-
-    pub fn push(&mut self, pcm: &[f32]) -> Option<Vec<f32>> {
-        if pcm.is_empty() {
-            return None;
-        }
-        let n_frames = pcm.len() / Self::HOP;
-        let mut first_act: Option<usize> = None;
-        let mut last_act: Option<usize> = None;
-        if n_frames > 0 {
-            for f in 0..n_frames {
-                let sl = &pcm[f * Self::HOP..(f + 1) * Self::HOP];
-                let mut s = 0.0f32;
-                for &x in sl {
-                    s += x * x;
-                }
-                if (s / Self::HOP as f32).sqrt() > Self::THR {
-                    if first_act.is_none() {
-                        first_act = Some(f);
-                    }
-                    last_act = Some(f);
-                }
-            }
-        } else {
-            let s: f32 = pcm.iter().map(|x| x * x).sum();
-            if (s / pcm.len() as f32).sqrt() > Self::THR {
-                first_act = Some(0);
-                last_act = Some(0);
-            }
-        }
-
-        if !self.started {
-            let Some(fa) = first_act else {
-                self.lead_ring.extend_from_slice(pcm);
-                if self.lead_ring.len() > Self::LEAD_PAD {
-                    let drop = self.lead_ring.len() - Self::LEAD_PAD;
-                    self.lead_ring.drain(0..drop);
-                }
-                return None;
-            };
-            self.started = true;
-            let la = last_act.unwrap_or(fa);
-            let first_pos = fa * Self::HOP;
-            let last_end = if n_frames > 0 {
-                ((la + 1) * Self::HOP).min(pcm.len())
-            } else {
-                pcm.len()
-            };
-            let mut combined = std::mem::take(&mut self.lead_ring);
-            let lead_len = combined.len();
-            combined.extend_from_slice(&pcm[..last_end]);
-            let start_idx = (lead_len + first_pos).saturating_sub(Self::LEAD_PAD);
-            let mut out = combined[start_idx..].to_vec();
-            if self.fade_samples > 0 {
-                apply_fade_in(&mut out, self.fade_samples);
-            }
-            self.pending_tail.clear();
-            self.pending_tail.extend_from_slice(&pcm[last_end..]);
-            return if out.is_empty() { None } else { Some(out) };
-        }
-
-        match last_act {
-            None => {
-                self.pending_tail.extend_from_slice(pcm);
-                None
-            }
-            Some(la) => {
-                let last_end = if n_frames > 0 {
-                    ((la + 1) * Self::HOP).min(pcm.len())
-                } else {
-                    pcm.len()
-                };
-                let mut out = std::mem::take(&mut self.pending_tail);
-                out.extend_from_slice(&pcm[..last_end]);
-                self.pending_tail.extend_from_slice(&pcm[last_end..]);
-                if out.is_empty() {
-                    None
-                } else {
-                    Some(out)
-                }
-            }
-        }
-    }
-
-    pub fn finish(mut self) -> Option<Vec<f32>> {
-        if self.started {
-            if self.pending_tail.is_empty() {
-                return None;
-            }
-            let keep = self.pending_tail.len().min(Self::TRAIL_PAD);
-            let mut out = self.pending_tail[..keep].to_vec();
-            if self.fade_samples > 0 {
-                apply_fade_out(&mut out, self.fade_samples);
-            }
-            Some(out)
-        } else if !self.lead_ring.is_empty() {
-            Some(std::mem::take(&mut self.lead_ring))
-        } else {
-            None
-        }
-    }
-}
-
-/// Trailing silence duration (400 ms at 24 kHz) that stops runaway decoding on
-/// standalone short single-clause utterances when EOS fails to fire.
-pub const SHORT_CHUNK_SILENCE_SAMPLES: usize = 9_600;
-
-/// Trailing silence duration (900 ms at 24 kHz) that stops post-sentence
-/// silence-then-babble run-ons on longer single-clause utterances with no
-/// internal clause or sentence punctuation.
-pub const SINGLE_CLAUSE_SILENCE_SAMPLES: usize = 21_600;
-
-fn is_single_clause_text(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let body = trimmed.trim_end_matches(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '.' | '!' | '?' | '。' | '！' | '？' | '؟' | '।' | '"' | '\'' | '”' | '’' | '»'
-                    | '」' | '』' | ')' | ']' | '}' | '）' | '】'
-            )
-    });
-    if body.is_empty() {
-        return false;
-    }
-    !body.chars().any(|c| {
-        matches!(
-            c,
-            ',' | '，'
-                | '、'
-                | ';'
-                | '；'
-                | ':'
-                | '：'
-                | '—'
-                | '–'
-                | '…'
-                | '.'
-                | '!'
-                | '?'
-                | '。'
-                | '！'
-                | '？'
-                | '؟'
-                | '।'
-                | '\n'
-                | '\r'
-        )
-    })
-}
-
-/// Returns `true` when a chunk is a short, single-clause utterance (no internal
-/// clause/sentence pause punctuation) where a long post-speech silence indicates
-/// a missed EOS rather than a natural mid-sentence pause.
-pub fn is_short_single_clause(text: &str, token_count: usize) -> bool {
-    if token_count == 0 || token_count > 16 {
-        return false;
-    }
-    let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 24 {
-        return false;
-    }
-    is_single_clause_text(trimmed)
-}
-
-/// Returns the trailing-silence stop threshold (in 24 kHz samples) for a chunk,
-/// or `None` for multi-clause / multi-sentence chunks where natural pauses can be long.
-///
-/// - Short single-clause chunks (`<= 24` chars and `<= 16` tokens): `400 ms`
-/// - Longer single-clause chunks (no internal punctuation): `900 ms`
-pub fn short_chunk_silence_samples(text: &str, token_count: usize) -> Option<usize> {
-    if token_count == 0 || !is_single_clause_text(text) {
-        return None;
-    }
-    if is_short_single_clause(text, token_count) {
-        Some(SHORT_CHUNK_SILENCE_SAMPLES)
-    } else {
-        Some(SINGLE_CLAUSE_SILENCE_SAMPLES)
-    }
-}
-
-/// Default per-chunk `max_steps` scaled by post-normalization token count (80 ms/step).
-/// Keeps normal sentences well within headroom while bounding short runaway utterances
-/// that never pause or trigger EOS (instead of running the full 300 steps / 24 s).
-pub fn default_chunk_max_steps(token_count: usize) -> usize {
-    token_count.saturating_mul(4).saturating_add(20).clamp(32, 300)
-}
-
-/// Hop-by-hop silence detector for stopping short-chunk runaway generation as soon
-/// as speech is followed by `max_silence_samples` of contiguous silence.
-pub struct SilenceStopMonitor {
-    max_silence: usize,
-    active_hops: usize,
-    silent_samples: usize,
-    stopped: bool,
-}
-
-impl SilenceStopMonitor {
-    const HOP: usize = 240; // 10 ms at 24 kHz
-    const THR_SQ: f32 = 0.005 * 0.005;
-    /// Require at least 60 ms of active speech before arming silence-stop so a
-    /// brief onset click/breath never truncates the utterance before the word starts.
-    const MIN_ACTIVE_HOPS: usize = 6;
-
-    pub fn new(max_silence_samples: usize) -> Self {
-        Self {
-            max_silence: max_silence_samples,
-            active_hops: 0,
-            silent_samples: 0,
-            stopped: false,
-        }
-    }
-
-    pub fn is_stopped(&self) -> bool {
-        self.stopped
-    }
-
-    /// Scan `pcm` in 10 ms hops. Returns `None` to keep streaming the full slice, or
-    /// `Some(keep_len)` when the silence threshold was hit at `keep_len` inside `pcm`
-    /// (so any hallucinated restart later in the same batch is discarded).
-    pub fn check(&mut self, pcm: &[f32]) -> Option<usize> {
-        if self.stopped {
-            return Some(0);
-        }
-        if pcm.is_empty() || self.max_silence == 0 {
-            return None;
-        }
-        let n_frames = pcm.len() / Self::HOP;
-        for f in 0..n_frames {
-            let start = f * Self::HOP;
-            let end = start + Self::HOP;
-            let ss: f32 = pcm[start..end].iter().map(|&x| x * x).sum();
-            if ss > Self::THR_SQ * (Self::HOP as f32) {
-                self.active_hops += 1;
-                self.silent_samples = 0;
-            } else if self.active_hops >= Self::MIN_ACTIVE_HOPS {
-                self.silent_samples += Self::HOP;
-                if self.silent_samples >= self.max_silence {
-                    self.stopped = true;
-                    return Some(end);
-                }
-            }
-        }
-        let rem_start = n_frames * Self::HOP;
-        if rem_start < pcm.len() {
-            let sl = &pcm[rem_start..];
-            let ss: f32 = sl.iter().map(|&x| x * x).sum();
-            if ss > Self::THR_SQ * (sl.len() as f32) {
-                self.active_hops += 1;
-                self.silent_samples = 0;
-            } else if self.active_hops >= Self::MIN_ACTIVE_HOPS {
-                self.silent_samples += sl.len();
-                if self.silent_samples >= self.max_silence {
-                    self.stopped = true;
-                    return Some(pcm.len());
-                }
-            }
-        }
-        None
-    }
-}
+pub use crate::audio::*;
 
 #[cfg(test)]
 mod en_lookup_tests {
@@ -1917,62 +1453,5 @@ mod en_lookup_tests {
             .unwrap()
             .join()
             .unwrap();
-    }
-}
-
-#[cfg(test)]
-mod short_stop_tests {
-    use super::*;
-
-    #[test]
-    fn short_single_clause_classification() {
-        assert!(is_short_single_clause("好。", 4));
-        assert!(is_short_single_clause("是的", 5));
-        assert!(is_short_single_clause("네", 3));
-        assert!(is_short_single_clause("Ja.", 3));
-        assert!(is_short_single_clause("Bonjour.", 7));
-        assert!(is_short_single_clause("お願いします。", 11));
-        assert!(!is_short_single_clause("Wait, what?", 6));
-        assert!(!is_short_single_clause("今天天气真不错，我们去公园散步吧。", 33));
-        assert!(!is_short_single_clause("Dr. Smith.", 8));
-        assert!(!is_short_single_clause("One. Two.", 8));
-        assert!(!is_short_single_clause("Longer single clause sentence", 17));
-        assert_eq!(
-            short_chunk_silence_samples("Abri o protocolo de abdome total.", 22),
-            Some(SINGLE_CLAUSE_SILENCE_SAMPLES)
-        );
-        assert_eq!(
-            short_chunk_silence_samples("Tarefa concluída. Próxima: rim esquerdo.", 25),
-            None
-        );
-        assert_eq!(
-            short_chunk_silence_samples("Bonjour.", 7),
-            Some(SHORT_CHUNK_SILENCE_SAMPLES)
-        );
-    }
-
-    #[test]
-    fn chunk_max_steps_bounds() {
-        assert_eq!(default_chunk_max_steps(3), 32);
-        assert_eq!(default_chunk_max_steps(4), 36);
-        assert_eq!(default_chunk_max_steps(7), 48);
-        assert_eq!(default_chunk_max_steps(15), 80);
-        assert_eq!(default_chunk_max_steps(70), 300);
-        assert_eq!(default_chunk_max_steps(280), 300);
-    }
-
-    #[test]
-    fn silence_monitor_cuts_before_hallucinated_restart_in_same_batch() {
-        let mut mon = SilenceStopMonitor::new(SHORT_CHUNK_SILENCE_SAMPLES);
-        let lead_silence = vec![0.0f32; 4800];
-        let speech = vec![0.08f32; 4800]; // 200 ms (20 active hops)
-        assert_eq!(mon.check(&lead_silence), None);
-        assert_eq!(mon.check(&speech), None);
-        // Single chunk containing 400 ms silence followed immediately by a hallucinated restart
-        let mut mixed = vec![0.0f32; SHORT_CHUNK_SILENCE_SAMPLES];
-        mixed.extend(vec![0.1f32; 4800]);
-        assert_eq!(mon.check(&mixed), Some(SHORT_CHUNK_SILENCE_SAMPLES));
-        assert!(mon.is_stopped());
-        assert_eq!(mon.check(&speech), Some(0));
     }
 }

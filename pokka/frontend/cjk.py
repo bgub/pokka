@@ -136,7 +136,7 @@ _MORA.update(N="ン", cl="ッ")
 _VOWELS = {"a", "i", "u", "e", "o"}
 
 
-def fullcontext_tokens(labels) -> list[str]:
+def _mora_tokens(labels) -> list[list[str]]:
     out = []
     consonant = ""
     for label in labels:
@@ -155,30 +155,70 @@ def fullcontext_tokens(labels) -> list[str]:
         mora = _MORA.get(key)
         if mora is None:
             raise KeyError(f"Unmapped Open JTalk mora: {key!r}")
-        out.extend(f"<ja:{c}>" for c in mora)
+        tokens = [f"<ja:{c}>" for c in mora]
         a = re.search(r"/A:-?\d+\+(\d+)\+(\d+)", label)
         f = re.search(r"/F:\d+_(\d+)#", label)
         if a and f:
             nucleus = int(f[1])
             if int(a[2]) == 1:
-                out.append("<ja:/>")
+                tokens.append("<ja:/>")
             elif int(a[1]) == nucleus:
-                out.append("<ja:↓>")
+                tokens.append("<ja:↓>")
+        out.append(tokens)
     return out
+
+
+def fullcontext_tokens(labels) -> list[str]:
+    return [token for mora in _mora_tokens(labels) for token in mora]
 
 
 def _kana_tokens(reading: str) -> list[str]:
     return [f"<ja:{chr(ord(c) + 96) if 'ぁ' <= c <= 'ゖ' else c}>" for c in reading]
 
 
-def openjtalk_tokens(span: str) -> list[str]:
-    """Resolve contextual Japanese readings for the native frontend."""
+def _continues_word(word: dict, previous: dict) -> bool:
+    """Whether a morpheme belongs with the one before: particles and endings do ("行き" + "ます")."""
+    pos, group = word["pos"], word["pos_group1"]
+    return (
+        pos in {"助詞", "助動詞"}
+        or group == "接尾"
+        or (group == "非自立" and pos != "名詞")
+        or previous["pos"] == "接頭詞"
+    )
+
+
+def openjtalk_words(span: str) -> list[tuple[str, list[str]]]:
+    """Resolve contextual Japanese readings: each word of ``span`` and the tokens that say it."""
     try:
         import pyopenjtalk
     except ModuleNotFoundError as exc:
         raise ImportError("Japanese synthesis requires pokka-tts[cjk] or pyopenjtalk-plus") from exc
     try:
-        tokens = fullcontext_tokens(pyopenjtalk.extract_fullcontext(span))
+        features = pyopenjtalk.run_frontend(span)
+        morae = _mora_tokens(pyopenjtalk.make_label(features))
     except KeyError:
-        tokens = []
-    return tokens or _kana_tokens(pyopenjtalk.g2p(span, kana=True))
+        morae = []
+    if not morae:
+        return [(span, _kana_tokens(pyopenjtalk.g2p(span, kana=True)))]
+    if (
+        "".join(f["string"] for f in features) != span
+        or sum(f["mora_size"] for f in features) != len(morae)
+    ):
+        return [(span, [token for mora in morae for token in mora])]
+
+    words: list[tuple[str, list[str]]] = []
+    start = 0
+    for i, feature in enumerate(features):
+        end = start + feature["mora_size"]
+        tokens = [token for mora in morae[start:end] for token in mora]
+        start = end
+        if i and _continues_word(feature, features[i - 1]):
+            surface, reading = words[-1]
+            words[-1] = (surface + feature["string"], reading + tokens)
+        else:
+            words.append((feature["string"], tokens))
+    return words
+
+
+def openjtalk_tokens(span: str) -> list[str]:
+    return [token for _, tokens in openjtalk_words(span) for token in tokens]

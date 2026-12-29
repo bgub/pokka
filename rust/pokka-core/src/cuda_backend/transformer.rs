@@ -18,6 +18,13 @@ pub(super) struct Layer {
     pub(super) down: Linear,
 }
 
+pub(super) struct AlignTarget<'a> {
+    pub buf: &'a DeviceBuffer,
+    pub heads: &'a [(usize, usize)],
+    pub text_start: usize,
+    pub text_len: usize,
+}
+
 pub(super) struct Transformer {
     pub(super) layers: Vec<Layer>,
     pub(super) d: usize,
@@ -179,9 +186,41 @@ impl Transformer {
             self.bos_before_voice.ptr, self.norm.ptr, self.embed_table.ptr, self.id_dev.ptr, self.x.ptr,
             d4 as u32, count as u32, rows as u32, (self.embed_rows - 1) as u32
         )?;
-        self.run(g, s, rows, 0, true, None)
+        self.run(g, s, rows, 0, true, None, None)
     }
 
+    fn dispatch_align(
+        &self,
+        g: &Kernels,
+        s: &CudaStream,
+        layer_idx: usize,
+        l: &Layer,
+        state: &DeviceBuffer,
+        align: &AlignTarget<'_>,
+        written_any: &mut bool,
+    ) -> Result<(), String> {
+        if align.text_len == 0 || align.heads.is_empty() {
+            return Ok(());
+        }
+        let p = g.p();
+        let inv_heads = 1.0f32 / align.heads.len() as f32;
+        for &(hl, hh) in align.heads {
+            if hl != layer_idx {
+                continue;
+            }
+            cuda_launch!(
+                s, p.attend_align, (1, 1), 256;
+                self.proj.ptr, l.q.ptr, l.keys.ptr, align.buf.ptr, state.ptr,
+                self.d as u32, self.kv as u32, self.cap as u32, self.rotary as u32,
+                hh as u32, align.text_start as u32, align.text_len as u32,
+                u32::from(*written_any), 0.125f32, inv_heads
+            )?;
+            *written_any = true;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         g: &Kernels,
@@ -190,10 +229,12 @@ impl Transformer {
         slot: usize,
         prefix: bool,
         step_state: Option<&DeviceBuffer>,
+        align: Option<&AlignTarget<'_>>,
     ) -> Result<(), String> {
         let p = g.p();
         let d = self.d as u32;
         let rms_threads = self.d / 4;
+        let mut align_written = false;
         let fuse_rms = !prefix
             && rows == 1
             && self.d <= 1024
@@ -245,6 +286,9 @@ impl Transformer {
                     l.keys.ptr, l.values.ptr, self.attn.ptr, state.ptr,
                     d, self.kv as u32, self.cap as u32, self.rotary as u32, i as u32, 0.125f32
                 )?;
+                if let Some(a) = align {
+                    self.dispatch_align(g, s, i, l, state, a, &mut align_written)?;
+                }
                 l.output.apply(g, s, &self.attn, &self.delta, 1)?;
                 l.up.apply_q8_swiglu_rms(
                     g,
@@ -284,6 +328,9 @@ impl Transformer {
                     l.keys.ptr, l.values.ptr, self.attn.ptr, state.ptr,
                     d, self.kv as u32, self.cap as u32, self.rotary as u32, i as u32, 0.125f32
                 )?;
+                if let Some(a) = align {
+                    self.dispatch_align(g, s, i, l, state, a, &mut align_written)?;
+                }
             } else {
                 cuda_launch!(
                     s, p.kv_write, (self.kv / 64, rows), 32;
@@ -348,8 +395,19 @@ impl Transformer {
         prev: &DeviceBuffer,
         step_state: &DeviceBuffer,
     ) -> Result<&'a DeviceBuffer, String> {
+        self.step_with_align(g, s, prev, step_state, None)
+    }
+
+    pub fn step_with_align<'a>(
+        &'a self,
+        g: &Kernels,
+        s: &CudaStream,
+        prev: &DeviceBuffer,
+        step_state: &DeviceBuffer,
+        align: Option<&AlignTarget<'_>>,
+    ) -> Result<&'a DeviceBuffer, String> {
         self.input.apply(g, s, prev, &self.x, 1)?;
-        self.run(g, s, 1, 0, false, Some(step_state))?;
+        self.run(g, s, 1, 0, false, Some(step_state), align)?;
         if let Some(proj) = &self.z {
             proj.apply(g, s, &self.norm, &self.delta, 1)?;
             Ok(&self.delta)

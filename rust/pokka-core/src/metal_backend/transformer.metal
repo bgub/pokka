@@ -166,6 +166,80 @@ kernel void attend_decode(device const half2 *proj [[buffer(0)]], device const f
     }
 }
 
+struct AlignParams {
+    uint d_kv;
+    uint slot_cap;
+    uint rotary_head;
+    uint text_start;
+    uint text_len;
+    uint step_accum;
+    float scale;
+    float inv_heads;
+};
+
+// Opt-in alignment-head attention capture over `[text_start .. text_start + text_len]`.
+// 1 threadgroup (256 threads = 8 simdgroups) per captured head; zero impact when disabled.
+kernel void attend_align(device const half2 *proj [[buffer(0)]], device const float2 *q_norm [[buffer(1)]],
+                         device const half2 *keys [[buffer(2)]], device float *out [[buffer(3)]],
+                         constant AlignParams &p [[buffer(10)]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+    uint lane = tid % 32, part = tid / 32;
+    uint d = p.d_kv >> 16, kv = p.d_kv & 0xffffu;
+    uint slot = p.slot_cap >> 16, capacity = p.slot_cap & 0xffffu;
+    uint rotary = p.rotary_head >> 16, head = p.rotary_head & 0xffffu;
+    uint step = p.step_accum >> 1, accum = p.step_accum & 1u;
+    uint gqa = d / kv;
+    uint kh = head / gqa;
+    uint q_src = head * 32 + lane;
+    uint base = kh * capacity * 32 + lane;
+    float2 q = normalized_pair(proj[q_src], q_norm, lane, slot, rotary) * p.scale;
+
+    float peak = -1e30f;
+    for (uint k = part; k < p.text_len; k += 8) {
+        float s = simd_sum(dot(q, float2(keys[base + (p.text_start + k) * 32])));
+        peak = max(peak, s);
+    }
+    threadgroup float scratch[8];
+    if (lane == 0)
+        scratch[part] = peak;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (part == 0) {
+        float m = simd_max(scratch[lane % 8]);
+        if (lane == 0)
+            scratch[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float top = scratch[0];
+
+    float sum = 0.f;
+    for (uint k = part; k < p.text_len; k += 8) {
+        float s = simd_sum(dot(q, float2(keys[base + (p.text_start + k) * 32])));
+        sum += exp(s - top);
+    }
+    if (lane == 0)
+        scratch[part] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (part == 0) {
+        float tot = simd_sum(lane < 8 ? scratch[lane] : 0.f);
+        if (lane == 0)
+            scratch[0] = tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_sum = (scratch[0] > 1e-12f) ? (p.inv_heads / scratch[0]) : 0.f;
+
+    uint out_base = step * p.text_len;
+    for (uint k = part; k < p.text_len; k += 8) {
+        float s = simd_sum(dot(q, float2(keys[base + (p.text_start + k) * 32])));
+        if (lane == 0) {
+            float w = exp(s - top) * inv_sum;
+            if (accum == 0)
+                out[out_base + k] = w;
+            else
+                out[out_base + k] += w;
+        }
+    }
+}
+
 // Single-token / small-row fallback attention (used if prefill rows < 4).
 kernel void attend(device const half2 *proj [[buffer(0)]], device const float2 *norm [[buffer(1)]],
                    device const half2 *keys [[buffer(2)]], device const half2 *vals [[buffer(3)]],

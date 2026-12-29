@@ -102,7 +102,10 @@ pub struct CudaEngine {
     flow: flow::Flow,
     vocos: vocos::Vocos,
     step_graph: Option<CudaGraphExec>,
+    align_buf: Option<(DeviceBuffer, [PinnedBuffer<f32>; 2], usize, usize)>,
 }
+
+type CudaAlignCfg<'a> = (&'a [(usize, usize)], usize, usize);
 
 impl CudaEngine {
     fn init_shared(
@@ -154,6 +157,7 @@ impl CudaEngine {
             flow,
             vocos,
             step_graph,
+            align_buf: None,
         }
     }
 
@@ -206,14 +210,30 @@ impl CudaEngine {
         &self.g.ctx.device_name
     }
 
-    fn launch_step(&self) -> Result<(), String> {
-        if let Some(graph) = &self.step_graph {
-            return graph.launch(&self.res.decode_stream);
+    fn launch_step(&self, align: Option<CudaAlignCfg<'_>>) -> Result<(), String> {
+        if align.is_none() {
+            if let Some(graph) = &self.step_graph {
+                return graph.launch(&self.res.decode_stream);
+            }
         }
         let s = &self.res.decode_stream;
-        let z = self
-            .transformer
-            .step(&self.g, s, &self.res.prev_dev, &self.res.step_state)?;
+        let target = align.and_then(|(heads, text_start, text_len)| {
+            self.align_buf
+                .as_ref()
+                .map(|(dev, _, _, _)| transformer::AlignTarget {
+                    buf: dev,
+                    heads,
+                    text_start,
+                    text_len,
+                })
+        });
+        let z = self.transformer.step_with_align(
+            &self.g,
+            s,
+            &self.res.prev_dev,
+            &self.res.step_state,
+            target.as_ref(),
+        )?;
         self.flow.step(
             &self.g,
             s,
@@ -253,6 +273,7 @@ impl CudaEngine {
         end: usize,
         index: usize,
         prefix: usize,
+        align: Option<CudaAlignCfg<'_>>,
     ) -> Result<Batch, String> {
         cuda_launch!(
             &self.res.decode_stream,
@@ -267,7 +288,7 @@ impl CudaEngine {
             .decode_start
             .record(&self.res.decode_stream)?;
         for _ in start..end {
-            self.launch_step()?;
+            self.launch_step(align)?;
         }
         self.res.outputs[index]
             .decode_end
@@ -278,6 +299,15 @@ impl CudaEngine {
             self.res.outputs[index].eos_host.as_bytes_mut(n_steps),
             &self.res.decode_stream,
         )?;
+        if let Some((_, _, text_len)) = align {
+            if let Some((dev, host_slots, _, _)) = self.align_buf.as_mut() {
+                dev.copy_to_host_async(
+                    start * text_len * 4,
+                    host_slots[index].as_bytes_mut(n_steps * text_len),
+                    &self.res.decode_stream,
+                )?;
+            }
+        }
         self.res.outputs[index]
             .decode_done
             .record(&self.res.decode_stream)?;
@@ -342,6 +372,20 @@ impl CudaEngine {
         voice_frames: usize,
         params: &GenParams,
         noise_override: Option<&[f32]>,
+        emit: impl FnMut(&[f32]) -> bool,
+    ) -> Result<GenStats, String> {
+        self.stream_until_with_attn(ids, voice, voice_frames, params, noise_override, None, emit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_until_with_attn(
+        &mut self,
+        ids: &[u32],
+        voice: &[f32],
+        voice_frames: usize,
+        params: &GenParams,
+        noise_override: Option<&[f32]>,
+        mut attn_cap: Option<&mut crate::align::AttentionCapture>,
         mut emit: impl FnMut(&[f32]) -> bool,
     ) -> Result<GenStats, String> {
         if voice_frames >= self.capacity
@@ -360,6 +404,30 @@ impl CudaEngine {
             return Ok(stats);
         }
 
+        let align_heads = attn_cap
+            .as_deref()
+            .filter(|_| !ids.is_empty())
+            .and_then(|cap| cap.selected_heads().map(<[_]>::to_vec));
+        if align_heads.is_some() {
+            let need_dev = limit * ids.len();
+            let need_host = MAX_BATCH * ids.len();
+            let need_alloc = self
+                .align_buf
+                .as_ref()
+                .is_none_or(|(_, _, dc, hc)| *dc < need_dev || *hc < need_host);
+            if need_alloc {
+                let dev_cap = need_dev.next_multiple_of(4096);
+                let host_cap = need_host.next_multiple_of(1024);
+                let dev = self.g.scratch(dev_cap * 4)?;
+                let h0 = PinnedBuffer::alloc(&self.g.ctx, host_cap)?;
+                let h1 = PinnedBuffer::alloc(&self.g.ctx, host_cap)?;
+                self.align_buf = Some((dev, [h0, h1], dev_cap, host_cap));
+            }
+        }
+        let align_cfg = align_heads
+            .as_deref()
+            .map(|heads| (heads, 1 + voice_frames, ids.len()));
+
         self.res.prefill_start.record(&self.res.decode_stream)?;
         self.transformer
             .prefill(&self.g, &self.res.decode_stream, ids, voice, voice_frames)?;
@@ -374,7 +442,7 @@ impl CudaEngine {
             .prev_dev
             .copy_from_host_async(self.res.prev_host.as_bytes(32), &self.res.decode_stream)?;
 
-        let mut batch = self.submit_batch(0, first_end, 0, prefix)?;
+        let mut batch = self.submit_batch(0, first_end, 0, prefix, align_cfg)?;
         self.upload_noise_range(first_end..limit, &mut rng, std_dev, noise_override)?;
 
         let chunk = params.chunk_frames.clamp(1, MAX_BATCH);
@@ -401,6 +469,16 @@ impl CudaEngine {
                 params,
                 &mut limit,
             );
+            if let (Some(cap), Some((_, _, tl))) = (attn_cap.as_deref_mut(), align_cfg) {
+                let valid_end = batch.end.min(limit);
+                if valid_end > batch.start {
+                    if let Some((_, host_slots, _, _)) = &self.align_buf {
+                        let rows = &host_slots[batch.index].as_slice()
+                            [..(valid_end - batch.start) * tl];
+                        cap.push_rows(rows);
+                    }
+                }
+            }
 
             let cur_chunk = if !speech_started && batch.end < max_onset_step {
                 1
@@ -409,7 +487,7 @@ impl CudaEngine {
             };
             let next = if batch.end < limit {
                 let next_end = (batch.end + cur_chunk).min(limit);
-                Some(self.submit_batch(batch.end, next_end, batch.index ^ 1, prefix)?)
+                Some(self.submit_batch(batch.end, next_end, batch.index ^ 1, prefix, align_cfg)?)
             } else {
                 None
             };

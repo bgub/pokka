@@ -6,7 +6,7 @@
 from pokka import PokkaTTS
 
 tts = PokkaTTS.from_pretrained("bgub/pokka", variant="mini")
-print(tts.backend)  # "metal", "wgpu" or "cpu"
+print(tts.backend)  # "metal", "cuda", "wgpu" or "cpu"
 ```
 
 Loading takes much longer than generating a sentence, so create one `PokkaTTS` and reuse it.
@@ -15,7 +15,7 @@ Loading takes much longer than generating a sentence, so create one `PokkaTTS` a
 |---|---|---|
 | `path_or_repo` | `"bgub/pokka"` | A Hugging Face repo, or a folder you've already downloaded. |
 | `variant` | `"pokka"` | `"pokka"`, `"mini"` or `"web"`. The web version is a smaller Mini that can't clone voices. |
-| `backend` | `"auto"` | `"metal"`, `"wgpu"` or `"cpu"`. Auto tries them in that order. |
+| `backend` | `"auto"` | `"metal"`, `"cuda"`, `"wgpu"` or `"cpu"`. Auto tries native GPU (`metal`/`cuda`), then `wgpu`, then `cpu`. |
 | `revision` | `None` | A specific Hugging Face revision, to pin the weights. |
 | `token` | `None` | A Hugging Face token, for private repos. |
 | `ar_diacritizer` | `None` | Optional `Callable[[str], str]` that adds Arabic tashkeel to undiacritized `ar-MSA` text. User-supplied diacritics and Arabic dialects are left untouched. |
@@ -46,6 +46,8 @@ sf.write("invoice.wav", wav, tts.SAMPLE_RATE)
 | `seed` | `470` | Change it for a different reading of the same text. |
 | `pause_seconds` | `0.22` | Silence added where Pokka splits the text. |
 | `paragraph_pause_seconds` | `0.45` | Silence added between paragraphs. |
+| `max_pause_seconds` | `0.6` | Cap interior dead-silence runs within a chunk. Pass `None` to leave pauses untouched. |
+| `timestamps` | `False` | Return word-level timestamps in `info["words"]`. |
 
 There is no speed setting.
 
@@ -58,6 +60,23 @@ There is no speed setting.
 | `rt` | Speed, as a multiple of real time. |
 | `ttfa_ms` | Time to the first audio, in milliseconds. |
 | `chunks` | Details for each piece of text. `hit_cap` is `True` if a piece reached its length limit before finishing. If that happens, try another `seed`. |
+| `words` | Present when `timestamps=True`. List of `{word, start_s, end_s, char_start, char_end}` entries where `text[char_start:char_end] == word`. |
+
+## Word timestamps
+
+Set `timestamps=True` on `generate`, or pass `timestamps_out` / `on_word` to `stream`, to align every word back to the original text (preserving numbers, currencies, dates, and punctuation such as `$42.50` or `Dr.`):
+
+```python
+wav, info = tts.generate("Dr. Smith spent $42.50 today.", lang="en", timestamps=True)
+for w in info["words"]:
+    print(f"{w['word']:10s} {w['start_s']:.2f}s - {w['end_s']:.2f}s")
+
+live_words = []
+for samples in tts.stream("Testing live word timestamps.", lang="en", timestamps_out=live_words, on_word=print):
+    ...
+```
+
+Timestamps work across all 25 languages and all backends (`metal`, `cuda`, `wgpu`, `cpu`) with zero overhead when off.
 
 ## Stream audio
 

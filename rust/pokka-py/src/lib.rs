@@ -1,10 +1,13 @@
 mod normalizer;
 mod processing;
-mod runtime;
 mod stream;
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
-use pokka_core::{apply_edge_fade, trim_chunk_silence, GenParams, GenStats, PokkaFrontend};
-use pyo3::exceptions::PyRuntimeError;
+use pokka_core::align::{convert_offsets, Offsets};
+use pokka_core::{
+    ChunkAccumulator, GenParams, GenStats, PokkaFrontend, Runtime, DEFAULT_FADE_SAMPLES,
+    SAMPLE_RATE,
+};
+use pyo3::exceptions::{PyKeyError, PyRuntimeError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::sync::Arc;
@@ -13,14 +16,14 @@ fn stats_to_pydict<'py>(py: Python<'py>, st: &GenStats) -> PyResult<Bound<'py, P
     let d = PyDict::new(py);
     d.set_item("steps", st.steps)?;
     d.set_item("samples", st.samples)?;
-    d.set_item("seconds", st.samples as f64 / 24000.0)?;
+    d.set_item("seconds", st.samples as f64 / SAMPLE_RATE as f64)?;
     d.set_item("prefill_ms", st.prefill_ms)?;
     d.set_item("ttfa_ms", st.ttfa_ms)?;
     d.set_item("total_ms", st.total_ms)?;
     d.set_item(
         "speed_xrt",
         if st.total_ms > 0.0 {
-            (st.samples as f64 / 24000.0) / (st.total_ms / 1000.0)
+            (st.samples as f64 / SAMPLE_RATE as f64) / (st.total_ms / 1000.0)
         } else {
             0.0
         },
@@ -32,10 +35,8 @@ fn stats_to_pydict<'py>(py: Python<'py>, st: &GenStats) -> PyResult<Bound<'py, P
 
 #[pyclass(name = "PokkaEngine")]
 struct PyPokkaEngine {
-    runtime: Arc<runtime::Runtime>,
+    runtime: Arc<Runtime>,
     frontend: Option<PokkaFrontend>,
-    bundle: std::path::PathBuf,
-    encoder: std::sync::OnceLock<Result<pokka_core::mimi::MimiEncoder, String>>,
 }
 
 fn voice_samples(voice: PyReadonlyArray2<'_, f32>) -> PyResult<Vec<f32>> {
@@ -63,14 +64,27 @@ impl PyPokkaEngine {
         voice: &[f32],
         params: &GenParams,
         max_silence_samples: Option<usize>,
+        return_attention: bool,
     ) -> PyResult<(Bound<'py, PyArray1<f32>>, Bound<'py, PyDict>)> {
-        let (wav, stats) = py
+        let (wav, stats, cap) = py
             .allow_threads(|| {
-                self.runtime
-                    .synthesize(tokens, voice, params, max_silence_samples)
+                self.runtime.synthesize_with_attn(
+                    tokens,
+                    voice,
+                    params,
+                    max_silence_samples,
+                    return_attention,
+                )
             })
             .map_err(PyRuntimeError::new_err)?;
-        Ok((PyArray1::from_vec(py, wav), stats_to_pydict(py, &stats)?))
+        let dict = stats_to_pydict(py, &stats)?;
+        if let Some(cap) = cap {
+            let arr = numpy::ndarray::Array2::from_shape_vec((cap.steps, cap.text_len), cap.weights)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            dict.set_item("attention", PyArray2::from_owned_array(py, arr))?;
+            dict.set_item("alignment_shift_s", self.runtime.alignment_shift_s())?;
+        }
+        Ok((PyArray1::from_vec(py, wav), dict))
     }
 }
 
@@ -87,34 +101,7 @@ impl PyPokkaEngine {
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
         let samples = audio.as_array().to_vec();
         let data = py
-            .allow_threads(|| {
-                let encoder = self
-                    .encoder
-                    .get_or_init(|| {
-                        let encoder = pokka_core::mimi::MimiEncoder::from_file(
-                            self.bundle.join("model.safetensors"),
-                        )?;
-                        #[cfg(all(
-                            feature = "wgpu-gpu",
-                            target_os = "macos",
-                            target_arch = "aarch64"
-                        ))]
-                        if self.runtime.name() == "metal" {
-                            return encoder.with_metal();
-                        }
-                        #[cfg(all(
-                            any(target_os = "linux", target_os = "windows"),
-                            any(target_arch = "x86_64", target_arch = "aarch64")
-                        ))]
-                        if self.runtime.name() == "cuda" {
-                            return encoder.with_cuda();
-                        }
-                        Ok(encoder)
-                    })
-                    .as_ref()
-                    .map_err(Clone::clone)?;
-                encoder.encode(&samples)
-            })
+            .allow_threads(|| self.runtime.encode_voice(&samples))
             .map_err(PyRuntimeError::new_err)?;
         let frames = numpy::ndarray::Array2::from_shape_vec((data.len() / 32, 32), data).unwrap();
         Ok(PyArray2::from_owned_array(py, frames))
@@ -129,8 +116,8 @@ impl PyPokkaEngine {
         backend: &str,
     ) -> PyResult<Self> {
         py.allow_threads(|| {
-            let model = runtime::Runtime::new(bundle_dir, q8_flow, backend)
-                .map_err(PyRuntimeError::new_err)?;
+            let model =
+                Runtime::new(bundle_dir, q8_flow, backend).map_err(PyRuntimeError::new_err)?;
             let frontend = if load_frontend {
                 Some(PokkaFrontend::from_bundle_dir(bundle_dir).map_err(PyRuntimeError::new_err)?)
             } else {
@@ -138,8 +125,6 @@ impl PyPokkaEngine {
             };
             Ok(Self {
                 runtime: Arc::new(model),
-                bundle: std::path::Path::new(bundle_dir).canonicalize()?,
-                encoder: Default::default(),
                 frontend,
             })
         })
@@ -171,7 +156,9 @@ impl PyPokkaEngine {
         temp = 0.25,
         chunk_frames = 8,
         max_tokens_per_chunk = None,
-        seed = 470
+        seed = 470,
+        timestamps = false,
+        max_pause_seconds = Some(0.6)
     ))]
     #[allow(clippy::too_many_arguments)]
     fn generate<'py>(
@@ -185,7 +172,10 @@ impl PyPokkaEngine {
         chunk_frames: usize,
         max_tokens_per_chunk: Option<usize>,
         seed: u64,
+        timestamps: bool,
+        max_pause_seconds: Option<f64>,
     ) -> PyResult<(Bound<'py, PyArray1<f32>>, Bound<'py, PyDict>)> {
+        let max_pause_samples = processing::max_pause_to_samples(max_pause_seconds)?;
         let fe = self.frontend()?;
         let eff_var = variety.or((lang == "en").then_some("en-US"));
         let voice_key = voice.unwrap_or(lang);
@@ -197,7 +187,7 @@ impl PyPokkaEngine {
             max_tokens_per_chunk.unwrap_or_else(|| pokka_core::chunking::default_max_tokens(lang));
         let mut encode_cache: std::collections::HashMap<String, Vec<u32>> =
             std::collections::HashMap::new();
-        let plan = pokka_core::chunking::split(text, max_tok, true, 25, |s| {
+        let count = |s: &str| {
             if let Some(ids) = encode_cache.get(s) {
                 return PyResult::Ok(ids.len());
             }
@@ -205,26 +195,39 @@ impl PyPokkaEngine {
             let len = ids.len();
             encode_cache.insert(s.to_string(), ids);
             PyResult::Ok(len)
-        })?;
+        };
+        let plan = pokka_core::chunking::split_chunks(text, max_tok, true, 25, timestamps, count)?;
+        let mut offsets = Offsets::new(text, |_| 1);
         let encoded_chunks = plan
             .into_iter()
-            .map(|(ct, is_para)| {
-                let ids = match encode_cache.remove(&ct) {
-                    Some(ids) => ids,
-                    None => processing::encode(py, fe, lang, &ct, eff_var)?,
+            .map(|chunk| {
+                let (ids, words) = if timestamps {
+                    let (ids, words) =
+                        processing::encode_with_spans(py, fe, lang, &chunk.text, eff_var)?;
+                    let mut words = chunk.words_in_source(text, &words);
+                    convert_offsets(&mut words, &mut offsets);
+                    (ids, words)
+                } else {
+                    let ids = match encode_cache.remove(&chunk.text) {
+                        Some(ids) => ids,
+                        None => processing::encode(py, fe, lang, &chunk.text, eff_var)?,
+                    };
+                    (ids, Vec::new())
                 };
-                let max_sil = pokka_core::short_chunk_silence_samples(&ct, ids.len());
-                Ok((ids, is_para, max_sil))
+                let max_sil = pokka_core::short_chunk_silence_samples(&chunk.text, ids.len());
+                Ok((ids, words, chunk.paragraph_end, max_sil))
             })
             .collect::<PyResult<Vec<_>>>()?;
 
-        let (wav, stats) = py
+        let (wav, stats, all_words) = py
             .allow_threads(|| {
                 let t0 = std::time::Instant::now();
-                let mut all_wav = Vec::new();
+                let mut acc = ChunkAccumulator::new(DEFAULT_FADE_SAMPLES, max_pause_samples);
                 let mut stats = GenStats::default();
                 let n_chunks = encoded_chunks.len();
-                for (ci, (toks, is_para, max_sil)) in encoded_chunks.into_iter().enumerate() {
+                for (ci, (toks, spans, is_para, max_sil)) in
+                    encoded_chunks.into_iter().enumerate()
+                {
                     let params = GenParams {
                         temp,
                         max_steps: pokka_core::default_chunk_max_steps(toks.len()),
@@ -232,7 +235,9 @@ impl PyPokkaEngine {
                         seed: seed + ci as u64,
                         ..GenParams::default()
                     };
-                    let (w_raw, st) = self.runtime.synthesize(&toks, v_lat, &params, max_sil)?;
+                    let (w_raw, st, cap) =
+                        self.runtime
+                            .synthesize_with_attn(&toks, v_lat, &params, max_sil, timestamps)?;
                     if ci == 0 {
                         stats.ttfa_ms = st.ttfa_ms;
                     }
@@ -240,27 +245,45 @@ impl PyPokkaEngine {
                     stats.steps += st.steps;
                     stats.decode_ms_per_step += st.decode_ms_per_step * st.steps as f64;
                     stats.vocos_ms_per_step += st.vocos_ms_per_step * st.steps as f64;
-                    let mut w = trim_chunk_silence(&w_raw);
-                    apply_edge_fade(&mut w, 120);
-                    all_wav.extend_from_slice(&w);
-                    if ci + 1 < n_chunks {
-                        let gap = if is_para { 10800 } else { 5280 };
-                        all_wav.resize(all_wav.len() + gap, 0.0);
-                    }
+                    acc.push_chunk(&w_raw, cap.as_ref(), &spans, is_para, ci + 1 == n_chunks);
                 }
                 stats.total_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                stats.samples = all_wav.len();
+                stats.samples = acc.pcm.len();
                 let steps = stats.steps.max(1) as f64;
                 stats.decode_ms_per_step /= steps;
                 stats.vocos_ms_per_step /= steps;
-                Ok::<_, String>((all_wav, stats))
+                Ok::<_, String>((acc.pcm, stats, acc.words))
             })
             .map_err(PyRuntimeError::new_err)?;
-        Ok((PyArray1::from_vec(py, wav), stats_to_pydict(py, &stats)?))
+        let dict = stats_to_pydict(py, &stats)?;
+        if timestamps {
+            dict.set_item("words", processing::words_to_pylist(py, &all_words)?)?;
+        }
+        Ok((PyArray1::from_vec(py, wav), dict))
     }
 
     fn list_voices(&self) -> Vec<String> {
         self.runtime.list_voices()
+    }
+
+    fn voice_info_json(&self, voice_id: &str) -> Option<String> {
+        self.runtime.voice_info_json(voice_id)
+    }
+
+    #[pyo3(signature = (voice, variety = None))]
+    fn resolve_voice<'py>(
+        &self,
+        py: Python<'py>,
+        voice: &str,
+        variety: Option<&str>,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let (frames, data) = self
+            .runtime
+            .resolve_voice(voice, variety)
+            .map_err(PyKeyError::new_err)?;
+        let arr = numpy::ndarray::Array2::from_shape_vec((frames, 32), data.to_vec())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyArray2::from_owned_array(py, arr))
     }
 
     #[pyo3(signature = (
@@ -303,7 +326,7 @@ impl PyPokkaEngine {
             chunk_frames,
             seed,
         };
-        self.synthesize(py, &token_ids, voice, &params, None)
+        self.synthesize(py, &token_ids, voice, &params, None, false)
     }
 
     #[pyo3(signature = (
@@ -316,7 +339,9 @@ impl PyPokkaEngine {
         max_steps = 300,
         chunk_frames = 8,
         seed = 470,
-        max_silence_samples = None
+        max_silence_samples = None,
+        word_spans = None,
+        audio_offset_samples = 0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn stream_with_latents<'py>(
@@ -331,6 +356,8 @@ impl PyPokkaEngine {
         chunk_frames: usize,
         seed: u64,
         max_silence_samples: Option<usize>,
+        word_spans: Option<Vec<processing::SpanTuple>>,
+        audio_offset_samples: usize,
     ) -> PyResult<stream::AudioStream> {
         let voice = voice_samples(voice_latents)?;
         let params = GenParams {
@@ -342,12 +369,14 @@ impl PyPokkaEngine {
             chunk_frames,
             seed,
         };
+        let align = word_spans.map(|sp| (processing::spans_from_tuples(sp), audio_offset_samples));
         Ok(stream::AudioStream::start(
             self.runtime.clone(),
             token_ids,
             voice,
             params,
             max_silence_samples,
+            align,
         ))
     }
 
@@ -361,7 +390,8 @@ impl PyPokkaEngine {
         max_steps = 300,
         chunk_frames = 8,
         seed = 470,
-        max_silence_samples = None
+        max_silence_samples = None,
+        return_attention = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn synthesize_with_latents<'py>(
@@ -377,6 +407,7 @@ impl PyPokkaEngine {
         chunk_frames: usize,
         seed: u64,
         max_silence_samples: Option<usize>,
+        return_attention: bool,
     ) -> PyResult<(Bound<'py, PyArray1<f32>>, Bound<'py, PyDict>)> {
         let voice = voice_samples(voice_latents)?;
         let params = GenParams {
@@ -388,7 +419,14 @@ impl PyPokkaEngine {
             chunk_frames,
             seed,
         };
-        self.synthesize(py, &token_ids, &voice, &params, max_silence_samples)
+        self.synthesize(
+            py,
+            &token_ids,
+            &voice,
+            &params,
+            max_silence_samples,
+            return_attention,
+        )
     }
 }
 

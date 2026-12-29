@@ -1,4 +1,4 @@
-use crate::config::{BundleConfig, VoicesRegistry};
+use crate::config::{BundleConfig, VoiceEntry, VoicesRegistry};
 use crate::flow::{FlowNet, FlowScratch};
 use crate::ops::{rms_norm, QLinear};
 use crate::safetensors::SafeTensors;
@@ -10,6 +10,48 @@ use std::sync::Mutex;
 
 pub use crate::sampling::SimpleRng;
 
+fn lookup_ci<'a, V>(map: &'a HashMap<String, V>, key: &str) -> Option<&'a V> {
+    if let Some(v) = map.get(key) {
+        return Some(v);
+    }
+    map.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v)
+}
+
+/// Return bundled voice preset IDs in registry order (or sorted preset keys if no registry).
+pub fn list_voice_ids(
+    voices_registry: Option<&VoicesRegistry>,
+    preset_voices: &HashMap<String, (usize, Vec<f32>)>,
+) -> Vec<String> {
+    if let Some(reg) = voices_registry {
+        if !reg.voices.is_empty() {
+            return reg.voices.iter().map(|v| v.id.clone()).collect();
+        }
+    }
+    let mut keys: Vec<String> = preset_voices.keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+/// Look up a bundled voice metadata entry by ID (case-insensitive).
+pub fn find_voice_entry<'a>(
+    voices_registry: Option<&'a VoicesRegistry>,
+    voice_id: &str,
+) -> Option<&'a VoiceEntry> {
+    let want = voice_id.trim();
+    voices_registry?
+        .voices
+        .iter()
+        .find(|v| v.id.eq_ignore_ascii_case(want))
+}
+
+/// Serialize a bundled voice metadata entry to JSON (preserving all extra fields).
+pub fn voice_info_json(voices_registry: Option<&VoicesRegistry>, voice_id: &str) -> Option<String> {
+    let entry = find_voice_entry(voices_registry, voice_id)?;
+    serde_json::to_string(entry).ok()
+}
+
 /// Resolve a preset voice ID, language code, or accent/variety against loaded voice presets.
 pub fn resolve_voice<'a>(
     voices_registry: Option<&VoicesRegistry>,
@@ -17,24 +59,43 @@ pub fn resolve_voice<'a>(
     voice_or_lang: &str,
     variety: Option<&str>,
 ) -> Result<(usize, &'a [f32]), String> {
-    if let Some((n, v)) = preset_voices.get(voice_or_lang) {
+    let key = voice_or_lang.trim();
+    let accent = variety.map(str::trim).filter(|s| !s.is_empty());
+
+    // 1. Direct preset ID match (registry entry or loaded preset map, case-insensitive).
+    if let Some(entry) = find_voice_entry(voices_registry, key) {
+        if let Some((n, v)) = lookup_ci(preset_voices, &entry.id) {
+            return Ok((*n, v.as_slice()));
+        }
+    }
+    if let Some((n, v)) = lookup_ci(preset_voices, key) {
         return Ok((*n, v.as_slice()));
     }
+
+    // 2. Registry variety / language default lookup.
     if let Some(reg) = voices_registry {
-        if let Some(var) = variety {
-            if let Some(vid) = reg.default_by_variety.get(var) {
-                if let Some((n, v)) = preset_voices.get(vid) {
-                    return Ok((*n, v.as_slice()));
-                }
+        let resolved_id = if let Some(acc) = accent {
+            let allow_accent = matches!(key.to_ascii_lowercase().as_str(), "en" | "ar" | "pt")
+                || key.eq_ignore_ascii_case(acc);
+            if allow_accent {
+                lookup_ci(&reg.default_by_variety, acc)
+                    .or_else(|| lookup_ci(&reg.default_by_variety, key))
+                    .or_else(|| lookup_ci(&reg.default_by_lang, key))
+            } else {
+                lookup_ci(&reg.default_by_variety, key)
+                    .or_else(|| lookup_ci(&reg.default_by_lang, key))
             }
-        }
-        if let Some(vid) = reg.default_by_lang.get(voice_or_lang) {
-            if let Some((n, v)) = preset_voices.get(vid) {
+        } else {
+            lookup_ci(&reg.default_by_variety, key)
+                .or_else(|| lookup_ci(&reg.default_by_lang, key))
+        };
+        if let Some(vid) = resolved_id {
+            if let Some((n, v)) = lookup_ci(preset_voices, vid) {
                 return Ok((*n, v.as_slice()));
             }
         }
     }
-    Err(format!("Voice preset '{voice_or_lang}' not found"))
+    Err(format!("Unknown voice preset '{voice_or_lang}' (variety={variety:?})"))
 }
 
 /// Lightweight wall-clock timer (no-op on `wasm32` where `std::time::Instant` panics).
@@ -388,6 +449,33 @@ impl PokkaModel {
         voice_frames: usize,
         params: &GenParams,
         noise_override: Option<&[f32]>,
+        on_chunk: F,
+    ) -> GenStats
+    where
+        F: FnMut(&[f32]) -> bool,
+    {
+        self.stream_until_with_attn(
+            token_ids,
+            voice_latents,
+            voice_frames,
+            params,
+            noise_override,
+            None,
+            on_chunk,
+        )
+    }
+
+    /// Stop decoding when a downstream consumer drops its stream, optionally capturing
+    /// per-step `audio -> text` attention weights into `attn_cap`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_until_with_attn<F>(
+        &self,
+        token_ids: &[u32],
+        voice_latents: &[f32],
+        voice_frames: usize,
+        params: &GenParams,
+        noise_override: Option<&[f32]>,
+        mut attn_cap: Option<&mut crate::align::AttentionCapture>,
         mut on_chunk: F,
     ) -> GenStats
     where
@@ -495,8 +583,12 @@ impl PokkaModel {
             let t_d = Timer::new();
 
             self.input_linear.matvec(&ws.prev, &mut ws.x_cur);
-            self.transformer
-                .step_b1(&mut ws.x_cur, &mut ws.cache, &mut ws.step_sc);
+            self.transformer.step_b1_with_attn(
+                &mut ws.x_cur,
+                &mut ws.cache,
+                &mut ws.step_sc,
+                attn_cap.as_deref_mut(),
+            );
             rms_norm(&ws.x_cur, &self.out_norm, 1e-6, &mut ws.h_norm);
             if let Some(zp) = &self.z_proj {
                 zp.matvec(&ws.h_norm, &mut ws.z_vec);

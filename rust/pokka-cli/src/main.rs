@@ -1,4 +1,4 @@
-use pokka_core::{GenParams, PokkaModel};
+use pokka_core::{GenParams, Runtime};
 use std::env;
 use std::fs::File;
 use std::io::Write;
@@ -97,15 +97,17 @@ fn main() {
     }
 
     let t0 = std::time::Instant::now();
-    let model = PokkaModel::from_dir(&bundle_dir, q8_flow).expect("failed to load model");
+    let runtime = Runtime::new(&bundle_dir, q8_flow, backend).expect("failed to load runtime");
     eprintln!(
-        "Loaded {} (q8_flow={}) in {:.1} ms",
+        "Loaded {} on {} '{}' (q8_flow={}) in {:.1} ms",
         bundle_dir.display(),
+        runtime.name(),
+        runtime.device_name(),
         q8_flow,
         t0.elapsed().as_secs_f64() * 1000.0
     );
 
-    let (v_frames, v_lat) = model
+    let (_v_frames, v_lat) = runtime
         .resolve_voice(&voice_id, None)
         .expect("voice not found");
     let noise_vec: Option<Vec<f32>> = noise_file.map(|p| {
@@ -124,104 +126,16 @@ fn main() {
         ..GenParams::default()
     };
 
-    #[cfg(any(
-        feature = "wgpu-gpu",
-        all(
-            any(target_os = "linux", target_os = "windows"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )
-    ))]
-    let tg = std::time::Instant::now();
-    #[cfg(all(feature = "wgpu-gpu", target_os = "macos", target_arch = "aarch64"))]
-    let mut metal = if matches!(backend, "gpu" | "metal") {
-        match pokka_core::MetalEngine::new(&model, 1024) {
-            Ok(engine) => {
-                eprintln!(
-                    "Initialized native Metal '{}' in {:.1} ms",
-                    engine.device_name(),
-                    tg.elapsed().as_secs_f64() * 1000.
-                );
-                backend = "metal";
-                Some(engine)
-            }
-            Err(e) if backend == "gpu" => {
-                eprintln!("Native Metal unavailable ({e}), falling back to wgpu");
-                None
-            }
-            Err(e) => panic!("Metal initialization failed: {e}"),
-        }
-    } else {
-        None
-    };
-    #[cfg(all(
-        any(target_os = "linux", target_os = "windows"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    let mut cuda = if matches!(backend, "gpu" | "cuda") {
-        match pokka_core::CudaEngine::new(&model, 1024) {
-            Ok(engine) => {
-                eprintln!(
-                    "Initialized native CUDA '{}' in {:.1} ms",
-                    engine.device_name(),
-                    tg.elapsed().as_secs_f64() * 1000.
-                );
-                backend = "cuda";
-                Some(engine)
-            }
-            Err(e) if backend == "gpu" => {
-                eprintln!("Native CUDA unavailable ({e}), falling back to wgpu");
-                None
-            }
-            Err(e) => panic!("CUDA initialization failed: {e}"),
-        }
-    } else {
-        None
-    };
-    #[cfg(feature = "wgpu-gpu")]
-    let gpu = if matches!(backend, "gpu" | "wgpu") {
-        let eng = pokka_core::WgpuEngine::new_blocking(&model, 1024).expect("wgpu init failed");
-        eprintln!(
-            "Initialized wgpu '{}' in {:.1} ms",
-            eng.adapter_name,
-            tg.elapsed().as_secs_f64() * 1000.
-        );
-        Some(eng)
-    } else {
-        None
-    };
     let mut last_wav = Vec::new();
     for r in 0..runs {
         let mut wav = Vec::new();
-        let mut emit = |pcm: &[f32]| wav.extend_from_slice(pcm);
         let noise = noise_vec.as_deref();
-        let st = match backend {
-            "cpu" => model.stream_tokens(&tokens, v_lat, v_frames, &params, noise, &mut emit),
-            #[cfg(all(feature = "wgpu-gpu", target_os = "macos", target_arch = "aarch64"))]
-            "metal" => metal
-                .as_mut()
-                .unwrap()
-                .stream_tokens(&tokens, v_lat, v_frames, &params, noise, &mut emit)
-                .expect("Metal synthesis failed"),
-            #[cfg(all(
-                any(target_os = "linux", target_os = "windows"),
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
-            "cuda" => cuda
-                .as_mut()
-                .unwrap()
-                .stream_tokens(&tokens, v_lat, v_frames, &params, noise, &mut emit)
-                .expect("CUDA synthesis failed"),
-            #[cfg(feature = "wgpu-gpu")]
-            "gpu" | "wgpu" => gpu
-                .as_ref()
-                .unwrap()
-                .stream_tokens_blocking(&model, &tokens, v_lat, v_frames, &params, noise, &mut emit)
-                .expect("wgpu synthesis failed"),
-            _ => {
-                eprintln!("The requested backend is unavailable in this build");
-                std::process::exit(1);
-            }
-        };
+        let st = runtime
+            .stream_with_attn(&tokens, v_lat, &params, noise, None, |pcm| {
+                wav.extend_from_slice(pcm);
+                true
+            })
+            .expect("synthesis failed");
         let audio_s = wav.len() as f64 / 24000.0;
         let xrt = audio_s / (st.total_ms / 1000.0);
         println!(
