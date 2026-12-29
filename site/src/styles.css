@@ -91,8 +91,32 @@ main > section { padding-block: 72px; border-bottom: 1px solid var(--line) }
 }
 #heroSampler { padding: 24px 28px 12px; border-radius: 16px; min-width: 0 }
 #heroSampler :focus-visible, #playerDock :focus-visible, .code :focus-visible { outline-color: var(--signal) }
-#preview { padding: 0 4px 16px }
+#preview { padding: 0 4px 14px }
 .scale { display: flex; justify-content: space-between; padding-top: 8px; font-size: .8125rem; color: var(--muted) }
+.preview-quote {
+  margin-top: 12px; padding-top: 10px; border-top: 1px solid #353631;
+  font: 400 1.0625rem/1.5 Georgia, serif; color: #c9cac1;
+  max-height: 3.75em; overflow-y: auto; scrollbar-width: none; text-wrap: pretty;
+}
+.preview-quote::-webkit-scrollbar { display: none }
+.preview-quote .w:hover { background: #ff805220; color: var(--paper) }
+.preview-quote.is-synced .w { color: #87897f }
+.preview-quote.is-synced .w.spoken { color: var(--paper) }
+.preview-quote.is-synced .w.active {
+  color: var(--signal); background: #ff805226; padding-inline: 2px; margin-inline: -2px;
+}
+
+/* Word-level synced highlighting across listening room quotes and audiobooks. */
+[data-sync-key] .w {
+  border-radius: 3px; cursor: pointer;
+  transition: color .08s ease-out, background-color .08s ease-out;
+}
+[data-sync-key]:not(.preview-quote) .w:hover { background: #b83a1714 }
+[data-sync-key]:not(.preview-quote).is-synced .w { color: var(--muted) }
+[data-sync-key]:not(.preview-quote).is-synced .w.spoken { color: var(--ink) }
+[data-sync-key]:not(.preview-quote).is-synced .w.active {
+  color: var(--accent); background: #ff805230; padding-inline: 2px; margin-inline: -2px;
+}
 .sampler-row {
   display: grid; grid-template-columns: 36px 1.2fr 1fr auto; gap: 16px; align-items: center;
   width: 100%; min-height: 60px; text-align: start; border-top: 1px solid #41423d;
@@ -124,7 +148,7 @@ main > section { padding-block: 72px; border-bottom: 1px solid var(--line) }
   width: 2px; background: var(--played); opacity: 0; pointer-events: none;
 }
 .is-playing .wave:after, .wave:focus-within:after { opacity: 1 }
-#preview .wave { height: 108px; --peak: var(--signal); --played: var(--paper) }
+#preview .wave { height: 84px; --peak: var(--signal); --played: var(--paper) }
 #preview .wave svg { stroke-width: .72 }
 input[type=range] { appearance: none; background: transparent; cursor: pointer; width: 100%; height: 44px; min-width: 0 }
 .wave input { position: absolute; inset: 0; height: 100% }
