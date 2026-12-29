@@ -157,6 +157,7 @@ function Demo() {
             <div id="monitorStatus" class="monitor-status" role="status">
               Press Speak to load Pokka Mini and stream audio.
             </div>
+            <div id="transcript" class="transcript" hidden aria-label="Live spoken transcript"></div>
             <canvas id="waveCanvas" aria-hidden="true"></canvas>
             <div id="replayBar" class="replay-bar" hidden>
               <audio id="replayAudio" controls></audio>

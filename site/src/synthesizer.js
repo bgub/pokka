@@ -26,6 +26,184 @@ export function bindSynthesizer(node, signal, getSettings, onCpuFallback) {
   let pendingPcm = null;
   let waveLevels = new Array(56).fill(0.06);
 
+  let transcriptWords = [];
+  let activeWordIdx = -1;
+  let livePlayedSamples = 0;
+  let livePlayedAtMs = 0;
+  let streamedTotalSamples = 0;
+  let fallbackStartAt = null;
+  let highlightRaf = null;
+  let activeLang = "en";
+
+  function clearTranscript() {
+    transcriptWords = [];
+    activeWordIdx = -1;
+    const el = $("transcript");
+    if (el) {
+      el.hidden = true;
+      el.textContent = "";
+      el.classList?.remove?.("seekable");
+    }
+    node.querySelector?.(".monitor")?.classList?.remove?.("has-transcript");
+  }
+
+  function renderTranscriptPlan(payload) {
+    const el = $("transcript");
+    if (!el || typeof document.createElement !== "function") return;
+    const fullText = payload.text || "";
+    const words = payload.words || [];
+    transcriptWords = [];
+    activeWordIdx = -1;
+    el.textContent = "";
+    el.lang = activeLang || "en";
+    el.dir = "auto";
+    el.classList?.remove?.("seekable");
+
+    let cursor = 0;
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      const u0 = Math.max(cursor, Math.min(fullText.length, w.u16_start ?? cursor));
+      const u1 = Math.max(u0, Math.min(fullText.length, w.u16_end ?? u0));
+      if (u0 > cursor) {
+        el.appendChild(document.createTextNode(fullText.slice(cursor, u0)));
+      }
+      const span = document.createElement("span");
+      span.className = "w";
+      span.textContent = fullText.slice(u0, u1);
+      const idx = i;
+      span.onclick = () => seekToWord(idx);
+      el.appendChild(span);
+      transcriptWords.push({
+        word: w.word,
+        start_s: null,
+        end_s: null,
+        el: span,
+      });
+      cursor = u1;
+    }
+    if (cursor < fullText.length) {
+      el.appendChild(document.createTextNode(fullText.slice(cursor)));
+    }
+    el.hidden = transcriptWords.length === 0;
+    node.querySelector?.(".monitor")?.classList?.toggle?.("has-transcript", !el.hidden);
+  }
+
+  function applyWordTimings(payload) {
+    const offset = payload.offset || 0;
+    const items = payload.words || [];
+    for (let i = 0; i < items.length; i++) {
+      const entry = transcriptWords[offset + i];
+      if (!entry) continue;
+      entry.start_s = items[i].start_s;
+      entry.end_s = items[i].end_s;
+    }
+    updateHighlight();
+  }
+
+  function seekToWord(idx) {
+    const entry = transcriptWords[idx];
+    if (!entry || entry.start_s == null || !lastWavUrl) return;
+    replayAudio.currentTime = entry.start_s;
+    replayAudio.play().catch(() => {});
+    updateHighlight(entry.start_s);
+  }
+
+  function currentPlaybackTimeS() {
+    if (!replayAudio.paused) {
+      return replayAudio.currentTime || 0;
+    }
+    if (isSynthesizing || drainingJobId !== null || fallbackSources.length > 0) {
+      if (workletReady) {
+        let samples = livePlayedSamples;
+        if (livePlayedAtMs > 0 && samples < streamedTotalSamples) {
+          const dt = Math.min(0.12, Math.max(0, (performance.now() - livePlayedAtMs) / 1000));
+          samples = Math.min(streamedTotalSamples, samples + dt * 24000);
+        }
+        return samples / 24000;
+      }
+      if (audioCtx && fallbackStartAt !== null) {
+        return Math.max(0, audioCtx.currentTime - fallbackStartAt);
+      }
+    }
+    if (replayAudio.currentTime > 0) {
+      return replayAudio.currentTime;
+    }
+    return null;
+  }
+
+  function updateHighlight(forcedTimeS = null) {
+    if (!transcriptWords.length) return;
+    const t = forcedTimeS !== null ? forcedTimeS : currentPlaybackTimeS();
+    if (t === null) return;
+
+    let nextActive = -1;
+    for (let i = 0; i < transcriptWords.length; i++) {
+      const w = transcriptWords[i];
+      if (w.start_s == null || w.end_s == null) continue;
+      if (t >= w.start_s && t < w.end_s) {
+        nextActive = i;
+        break;
+      }
+      if (t >= w.end_s) {
+        // Keep subtle highlight on spoken words; don't stick active across long pauses
+        const nextW = transcriptWords[i + 1];
+        if (nextW && nextW.start_s != null && t < nextW.start_s && nextW.start_s - w.end_s < 0.14) {
+          nextActive = i;
+        }
+      }
+    }
+
+    for (let i = 0; i < transcriptWords.length; i++) {
+      const w = transcriptWords[i];
+      const isActive = i === nextActive;
+      const isSpoken = !isActive && w.end_s != null && t >= w.end_s;
+      w.el.classList.toggle("active", isActive);
+      w.el.classList.toggle("spoken", isSpoken);
+    }
+
+    if (nextActive !== activeWordIdx && nextActive >= 0) {
+      activeWordIdx = nextActive;
+      const wordEl = transcriptWords[nextActive].el;
+      const box = $("transcript");
+      if (box && wordEl && box.scrollHeight > box.clientHeight + 4) {
+        const top = wordEl.offsetTop - box.offsetTop;
+        const bottom = top + wordEl.offsetHeight;
+        if (top < box.scrollTop + 12 || bottom > box.scrollTop + box.clientHeight - 12) {
+          box.scrollTo?.({ top: Math.max(0, top - box.clientHeight * 0.35), behavior: "smooth" });
+        }
+      }
+    }
+  }
+
+  function stopHighlightLoop() {
+    if (highlightRaf !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(highlightRaf);
+    }
+    highlightRaf = null;
+  }
+
+  function startHighlightLoop() {
+    if (highlightRaf !== null || typeof requestAnimationFrame !== "function") return;
+    const tick = () => {
+      if (signal.aborted) {
+        highlightRaf = null;
+        return;
+      }
+      updateHighlight();
+      const active =
+        isSynthesizing ||
+        drainingJobId !== null ||
+        fallbackSources.length > 0 ||
+        !replayAudio.paused;
+      if (active) {
+        highlightRaf = requestAnimationFrame(tick);
+      } else {
+        highlightRaf = null;
+      }
+    };
+    highlightRaf = requestAnimationFrame(tick);
+  }
+
   function isMobileSafari() {
     const ua = navigator.userAgent || "";
     return /iPhone|iPad|iPod/i.test(ua) && /Safari/i.test(ua) && !/CriOS|FxiOS/i.test(ua);
@@ -61,12 +239,18 @@ export function bindSynthesizer(node, signal, getSettings, onCpuFallback) {
           processorOptions: { srcRate: 24000 },
         });
         playerNode.port.onmessage = ({ data }) => {
+          if (data.type === "time") {
+            livePlayedSamples = data.played;
+            livePlayedAtMs = performance.now();
+            return;
+          }
           if (data.type === "handoff") {
             continueInPlayer(data.id, data.remaining);
             return;
           }
           if (data.type !== "drained" || data.id !== drainingJobId) return;
           drainingJobId = null;
+          updateHighlight();
           syncStopButton();
         };
         playerNode.connect(audioCtx.destination);
@@ -86,6 +270,9 @@ export function bindSynthesizer(node, signal, getSettings, onCpuFallback) {
   function clearStreamPlayback() {
     pendingPcm = null;
     drainingJobId = null;
+    livePlayedSamples = 0;
+    livePlayedAtMs = 0;
+    fallbackStartAt = null;
     if (playerNode) {
       playerNode.port.postMessage("clear");
     }
@@ -113,6 +300,7 @@ export function bindSynthesizer(node, signal, getSettings, onCpuFallback) {
     src.connect(audioCtx.destination);
     const now = audioCtx.currentTime;
     const startAt = Math.max(now + 0.02, fallbackPlayTime);
+    if (fallbackStartAt === null) fallbackStartAt = startAt;
     src.start(startAt);
     fallbackPlayTime = startAt + buf.duration;
     fallbackSources.push({ src, startAt });
@@ -312,12 +500,25 @@ export function bindSynthesizer(node, signal, getSettings, onCpuFallback) {
         return;
       }
 
+      if (msg.type === "words") {
+        if (msg.id !== activeJobId || !msg.payload) return;
+        if (msg.payload.phase === "plan") {
+          renderTranscriptPlan(msg.payload);
+        } else {
+          applyWordTimings(msg.payload);
+        }
+        startHighlightLoop();
+        return;
+      }
+
       if (msg.type === "chunk") {
         if (msg.id !== activeJobId) return;
         const pcm = msg.pcm;
         streamedChunks.push(pcm);
+        streamedTotalSamples += pcm.length;
         playPcmChunk(pcm);
         pushWaveChunk(pcm);
+        startHighlightLoop();
         if (msg.ttfaMs != null) {
           $("statTtfa").textContent = `${Math.round(msg.ttfaMs)} ms`;
         }
@@ -349,6 +550,7 @@ export function bindSynthesizer(node, signal, getSettings, onCpuFallback) {
           replayAudio.src = lastWavUrl;
           $("downloadWav").href = lastWavUrl;
           $("replayBar").hidden = false;
+          $("transcript")?.classList?.add?.("seekable");
           setStatus(
             `Synthesized ${dur.toFixed(2)}s in ${(msg.elapsedMs / 1000).toFixed(2)}s on ${msg.backend}.`,
             false,
@@ -431,6 +633,9 @@ export function bindSynthesizer(node, signal, getSettings, onCpuFallback) {
     }
 
     streamedChunks = [];
+    streamedTotalSamples = 0;
+    activeLang = settings.lang || "en";
+    clearTranscript();
     waveLevels = new Array(56).fill(0.06);
     drawWave();
 
@@ -486,11 +691,28 @@ export function bindSynthesizer(node, signal, getSettings, onCpuFallback) {
     () => {
       // Speak may have paused the WAV before this event reached us.
       if (!replayAudio.paused) stopSpeech();
+      startHighlightLoop();
     },
     { signal },
   );
-  replayAudio.addEventListener("pause", syncStopButton, { signal });
-  replayAudio.addEventListener("ended", syncStopButton, { signal });
+  replayAudio.addEventListener(
+    "pause",
+    () => {
+      updateHighlight();
+      syncStopButton();
+    },
+    { signal },
+  );
+  replayAudio.addEventListener(
+    "ended",
+    () => {
+      updateHighlight(Number.isFinite(replayAudio.duration) ? replayAudio.duration + 0.01 : null);
+      syncStopButton();
+    },
+    { signal },
+  );
+  replayAudio.addEventListener("timeupdate", () => updateHighlight(), { signal });
+  replayAudio.addEventListener("seeked", () => updateHighlight(), { signal });
 
   $("textInput").addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !$("btnSpeak").disabled) {
@@ -500,6 +722,7 @@ export function bindSynthesizer(node, signal, getSettings, onCpuFallback) {
   });
   window.addEventListener("resize", drawWave, { signal });
   signal.addEventListener("abort", () => {
+    stopHighlightLoop();
     worker?.terminate();
     loadReject?.(signal.reason);
     replayAudio.pause();

@@ -251,10 +251,64 @@ async function handleSpeak(msg) {
     );
   };
 
+  const onWords = (jsonStr) => {
+    if (!jsonStr) return;
+    try {
+      post('words', { id, payload: JSON.parse(jsonStr) });
+    } catch (_) {}
+  };
+
   post('status', { id, stage: useGpu ? 'Streaming on WebGPU…' : 'Streaming on WASM SIMD128 CPU…' });
-  const resJson = useGpu
-    ? await engine.stream_text_gpu(text, lang, voice, variety || undefined, temp, 4, seed, onChunk)
-    : engine.stream_text_cpu(text, lang, voice, variety || undefined, temp, 4, seed, onChunk);
+  let resJson;
+  if (useGpu) {
+    resJson =
+      typeof engine.stream_text_gpu_aligned === 'function'
+        ? await engine.stream_text_gpu_aligned(
+            text,
+            lang,
+            voice,
+            variety || undefined,
+            temp,
+            4,
+            seed,
+            onChunk,
+            onWords,
+          )
+        : await engine.stream_text_gpu(
+            text,
+            lang,
+            voice,
+            variety || undefined,
+            temp,
+            4,
+            seed,
+            onChunk,
+          );
+  } else {
+    resJson =
+      typeof engine.stream_text_cpu_aligned === 'function'
+        ? engine.stream_text_cpu_aligned(
+            text,
+            lang,
+            voice,
+            variety || undefined,
+            temp,
+            4,
+            seed,
+            onChunk,
+            onWords,
+          )
+        : engine.stream_text_cpu(
+            text,
+            lang,
+            voice,
+            variety || undefined,
+            temp,
+            4,
+            seed,
+            onChunk,
+          );
+  }
 
   const elapsedMs = performance.now() - t0;
   post('done', {
