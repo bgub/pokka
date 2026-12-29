@@ -25,7 +25,7 @@ export function SiteFooter() {
   return (
     <footer class="wrap split">
       <span>
-        Pokka 1.0 by Ben Gubler · <Sponsor /> · Apache-2.0
+        Pokka 1.1 by Ben Gubler · <Sponsor /> · Apache-2.0
       </span>
       <Link to="/">Home</Link>
       <Link to="/docs">Docs</Link>

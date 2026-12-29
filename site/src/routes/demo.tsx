@@ -12,8 +12,8 @@ export const Route = createFileRoute("/demo")({
   head: () => ({
     meta: pageMeta(
       "/demo",
-      "Live Browser Demo — Pokka Mini 1.0 (WebGPU + WASM)",
-      "Try Pokka Mini 1.0 directly in your browser. 100% on-device multilingual text to speech powered by pure Rust WebGPU and WebAssembly SIMD128 — zero servers, works on desktop and mobile.",
+      "Live Browser Demo — Pokka Mini 1.1 (WebGPU + WASM)",
+      "Try Pokka Mini 1.1 directly in your browser. 100% on-device multilingual text to speech powered by pure Rust WebGPU and WebAssembly SIMD128 — zero servers, works on desktop and mobile.",
     ),
     links: [{ rel: "stylesheet", href: styles, precedence: "page" }],
   }),

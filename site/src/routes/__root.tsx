@@ -43,7 +43,7 @@ function Document() {
                   d="M4 13v6M12 3v26M20 7v18M28 13v6"
                 />
               </svg>
-              Pokka <span>1.0</span>
+              Pokka <span>1.1</span>
             </Link>
             <nav aria-label="Main">
               <Link to="/docs">Docs</Link>
