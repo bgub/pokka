@@ -131,6 +131,12 @@ pub struct StepScratch {
     pub ffn_act: Vec<f32>,
     pub v0_buf: Vec<f32>,
     pub scores: Vec<f32>,
+    /// `(layer, head)` pairs to measure.
+    pub(crate) alignment_heads: Vec<(usize, usize)>,
+    /// Prefix slots of the text tokens.
+    pub(crate) alignment_range: std::ops::Range<usize>,
+    /// Attention to each slot of `alignment_range`, summed over `alignment_heads`.
+    pub(crate) alignment: Vec<f32>,
 }
 
 impl StepScratch {
@@ -146,8 +152,27 @@ impl StepScratch {
             ffn_act: vec![0.0; arch.dim_feedforward],
             v0_buf: vec![0.0; kv_dim],
             scores: Vec::with_capacity(1024),
+            alignment_heads: Vec::new(),
+            alignment_range: 0..0,
+            alignment: Vec::new(),
         }
     }
+}
+
+#[inline(always)]
+fn attention_weights(
+    qh: &[f32],
+    kc: &[f32],
+    kv_base: usize,
+    head_dim: usize,
+    scale: f32,
+    weights: &mut [f32],
+) {
+    for (s, w) in weights.iter_mut().enumerate() {
+        let ks = &kc[kv_base + s * head_dim..kv_base + (s + 1) * head_dim];
+        *w = dot_f32(qh, ks) * scale;
+    }
+    softmax_inplace(weights);
 }
 
 #[inline(always)]
@@ -163,11 +188,7 @@ fn sdpa_head(
     scores: &mut [f32],
     out: &mut [f32],
 ) {
-    for (s, sc) in scores[..attend_len].iter_mut().enumerate() {
-        let ks = &kc[kv_base + s * head_dim..kv_base + (s + 1) * head_dim];
-        *sc = dot_f32(qh, ks) * scale;
-    }
-    softmax_inplace(&mut scores[..attend_len]);
+    attention_weights(qh, kc, kv_base, head_dim, scale, &mut scores[..attend_len]);
     out.fill(0.0);
     for (s, &w) in scores[..attend_len].iter().enumerate() {
         let vs = &vc[kv_base + s * head_dim..kv_base + (s + 1) * head_dim];
@@ -639,6 +660,9 @@ impl V4Transformer {
         let rcos = &rope_cos[..half_rope];
         let rsin = &rope_sin[..half_rope];
 
+        sc.alignment.clear();
+        sc.alignment.resize(sc.alignment_range.len(), 0.0);
+
         for (l_idx, layer) in self.layers.iter().enumerate() {
             rms_norm(x, &layer.norm1, 1e-6, &mut sc.norm_buf);
 
@@ -692,6 +716,19 @@ impl V4Transformer {
                 } else {
                     v_dst.copy_from_slice(v_src);
                 }
+            }
+
+            // The SDPA below discards its weights, so compute them here.
+            for &(_, h) in sc.alignment_heads.iter().filter(|(l, _)| *l == l_idx) {
+                attention_weights(
+                    &sc.proj_buf[h * head_dim..(h + 1) * head_dim],
+                    kc,
+                    h / heads_per_kv * cap * head_dim,
+                    head_dim,
+                    attn.scale,
+                    &mut sc.scores[..attend_len],
+                );
+                add_slice_inplace(&mut sc.alignment, &sc.scores[sc.alignment_range.clone()]);
             }
 
             // SDPA over 0..attend_len (parallel across heads, zero per-layer stack memset)
@@ -777,5 +814,112 @@ impl V4Transformer {
             add_slice_inplace(x, &sc.proj_out);
         }
         cache.len = attend_len;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIM: usize = 8;
+    const HEADS: usize = 2;
+    const HEAD_DIM: usize = DIM / HEADS;
+
+    fn linear(in_dim: usize, out_dim: usize) -> QLinear {
+        let weights = (0..in_dim * out_dim)
+            .map(|i| (i as f32 * 0.7).sin())
+            .collect();
+        QLinear::from_dense(in_dim, out_dim, weights, None)
+    }
+
+    fn transformer() -> V4Transformer {
+        let layer = || V4TransformerLayer {
+            norm1: vec![1.0; DIM],
+            norm1_post: None,
+            self_attn: V4Attention {
+                embed_dim: DIM,
+                num_heads: HEADS,
+                num_kv_heads: HEADS,
+                head_dim: HEAD_DIM,
+                scale: 1.0,
+                gated_attn: false,
+                in_proj: linear(DIM, 3 * DIM),
+                out_proj: linear(DIM, DIM),
+                q_norm: None,
+                k_norm: None,
+                v_res_lam: None,
+                return_v: false,
+            },
+            norm2: vec![1.0; DIM],
+            norm2_post: None,
+            linear1: linear(DIM, 2 * DIM),
+            linear2: linear(DIM, DIM),
+        };
+        V4Transformer {
+            arch: ArchConfig {
+                frames_per_step: 1,
+                d_model: DIM,
+                num_layers: 2,
+                num_heads: HEADS,
+                num_kv_heads: HEADS,
+                dim_feedforward: DIM,
+                flow_dim: DIM,
+                flow_depth: 1,
+                z_dim: None,
+                n_bins: 1,
+                rotary_dim_fraction: 1.0,
+                four_norm: false,
+                prefix_lm: true,
+            },
+            layers: vec![layer(), layer()],
+            inv_freq: vec![1.0, 0.01],
+        }
+    }
+
+    /// Output and alignment of a step where head `(1, 1)` attends to slot `target`.
+    fn step(slots: usize, target: usize, heads: &[(usize, usize)]) -> (Vec<f32>, Vec<f32>) {
+        let (layer, head) = (1, 1);
+        let transformer = transformer();
+        let input: Vec<f32> = (0..DIM).map(|i| (i as f32).cos()).collect();
+        let mut cache = KvCache::new(2, HEADS, HEAD_DIM, 256);
+        let mut scratch = StepScratch::new(&transformer.arch);
+
+        // A key parallel to the query left in the scratch draws the attention.
+        cache.len = slots;
+        transformer.step_b1(&mut input.clone(), &mut cache, &mut scratch);
+        let query = &scratch.proj_buf[head * HEAD_DIM..(head + 1) * HEAD_DIM];
+        let norm = dot_f32(query, query);
+        let base = (head * cache.capacity + target) * HEAD_DIM;
+        for (key, value) in cache.k[layer][base..base + HEAD_DIM].iter_mut().zip(query) {
+            *key = value * 1000.0 / norm;
+        }
+
+        cache.len = slots;
+        scratch.alignment_heads = heads.to_vec();
+        scratch.alignment_range = if heads.is_empty() { 0..0 } else { 3..slots };
+        let mut output = input;
+        transformer.step_b1(&mut output, &mut cache, &mut scratch);
+        (output, scratch.alignment)
+    }
+
+    #[test]
+    fn alignment_follows_the_attended_token_without_changing_the_output() {
+        // The SDPA is parallel from 64 slots.
+        for slots in [20, 100] {
+            let target = slots - 5;
+            let (plain, nothing) = step(slots, target, &[]);
+            assert!(nothing.is_empty());
+
+            let (measured, alignment) = step(slots, target, &[(1, 1)]);
+            assert_eq!(plain, measured);
+            assert_eq!(alignment.len(), slots - 3);
+            assert!(alignment[target - 3] > 0.9, "{alignment:?}");
+
+            let (_, summed) = step(slots, target, &[(0, 0), (1, 1)]);
+            let (_, other) = step(slots, target, &[(0, 0)]);
+            for ((sum, a), b) in summed.iter().zip(&alignment).zip(&other) {
+                assert!((sum - (a + b)).abs() < 1e-6);
+            }
+        }
     }
 }

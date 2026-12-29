@@ -393,8 +393,45 @@ impl PokkaModel {
     where
         F: FnMut(&[f32]) -> bool,
     {
-        let d_model = self.config.arch.d_model;
-        let ldim = self.config.arch.ldim();
+        self.stream_aligned(
+            token_ids,
+            voice_latents,
+            voice_frames,
+            params,
+            noise_override,
+            &[],
+            |pcm, _| on_chunk(pcm),
+        )
+    }
+
+    /// Experimental, CPU only: [`Self::stream_until`] that also passes the `token_ids` index read at
+    /// each step so far, which can run ahead of the PCM.
+    ///
+    /// `alignment_heads` are the `(layer, head)` pairs that follow the text, which depend on the
+    /// weights. Without any, the positions stay empty. Panics if a pair is out of range.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_aligned<F>(
+        &self,
+        token_ids: &[u32],
+        voice_latents: &[f32],
+        voice_frames: usize,
+        params: &GenParams,
+        noise_override: Option<&[f32]>,
+        alignment_heads: &[(usize, usize)],
+        mut on_chunk: F,
+    ) -> GenStats
+    where
+        F: FnMut(&[f32], &[usize]) -> bool,
+    {
+        let arch = &self.config.arch;
+        assert!(
+            alignment_heads
+                .iter()
+                .all(|&(layer, head)| layer < arch.num_layers && head < arch.num_heads),
+            "alignment head out of range: {alignment_heads:?}"
+        );
+        let d_model = arch.d_model;
+        let ldim = arch.ldim();
         let p_c = 1 + voice_frames + token_ids.len();
 
         let t_start = Timer::new();
@@ -418,6 +455,16 @@ impl PokkaModel {
         ws.cache.clear();
         ws.vocos_state.reset();
         ws.denorm_buf.clear();
+        ws.step_sc.alignment_heads.clear();
+        ws.step_sc
+            .alignment_heads
+            .extend_from_slice(alignment_heads);
+        ws.step_sc.alignment_range = if alignment_heads.is_empty() {
+            0..0
+        } else {
+            1 + voice_frames..p_c
+        };
+        let mut positions = Vec::new();
 
         // Build cond_prefix = [bos_before_voice, voice @ speaker_proj.T, tok_emb]
         let prefix_len = p_c * d_model;
@@ -497,6 +544,10 @@ impl PokkaModel {
             self.input_linear.matvec(&ws.prev, &mut ws.x_cur);
             self.transformer
                 .step_b1(&mut ws.x_cur, &mut ws.cache, &mut ws.step_sc);
+            let alignment = &ws.step_sc.alignment;
+            positions.extend(
+                (0..alignment.len()).max_by(|&a, &b| alignment[a].total_cmp(&alignment[b])),
+            );
             rms_norm(&ws.x_cur, &self.out_norm, 1e-6, &mut ws.h_norm);
             if let Some(zp) = &self.z_proj {
                 zp.matvec(&ws.h_norm, &mut ws.z_vec);
@@ -559,7 +610,7 @@ impl PokkaModel {
                         speech_started = true;
                     }
                     total_samples += pcm.len();
-                    if !on_chunk(&pcm) {
+                    if !on_chunk(&pcm, &positions) {
                         cancelled = true;
                         break;
                     }
@@ -580,7 +631,7 @@ impl PokkaModel {
                         ttfa_ms = t_start.ms();
                     }
                     total_samples += pcm.len();
-                    on_chunk(&pcm);
+                    on_chunk(&pcm, &positions);
                 }
             }
             {
@@ -589,7 +640,7 @@ impl PokkaModel {
                 vocos_ms += t_v.ms();
                 if !tail.is_empty() {
                     total_samples += tail.len();
-                    on_chunk(&tail);
+                    on_chunk(&tail, &positions);
                 }
             }
         }
@@ -652,5 +703,40 @@ mod tests {
         assert!(has_speech_energy(&loud_tail));
         assert!(has_speech_energy(&vec![0.01; 100]));
         assert!(!has_speech_energy(&vec![0.004; 100]));
+    }
+
+    #[test]
+    #[ignore = "requires POKKA_BUNDLE"]
+    fn stream_aligned_reports_positions_without_changing_audio() {
+        let model = PokkaModel::from_dir(std::env::var("POKKA_BUNDLE").unwrap(), false).unwrap();
+        let (frames, voice) = model.resolve_voice("en-us-f", None).unwrap();
+        let ids = [
+            11968, 12089, 2634, 224, 12015, 12044, 12029, 12035, 12016, 12034, 12026, 17,
+        ];
+        let params = GenParams {
+            max_steps: 12,
+            eos_threshold: f32::INFINITY,
+            ..Default::default()
+        };
+        let run = |heads: &[(usize, usize)]| {
+            let (mut pcm, mut positions) = (Vec::new(), Vec::new());
+            let stats =
+                model.stream_aligned(&ids, voice, frames, &params, None, heads, |chunk, read| {
+                    assert!(read.starts_with(&positions));
+                    pcm.extend_from_slice(chunk);
+                    positions = read.to_vec();
+                    true
+                });
+            (pcm, positions, stats.steps)
+        };
+
+        let (pcm, positions, steps) = run(&[(0, 0), (model.config.arch.num_layers - 1, 1)]);
+        assert_eq!(positions.len(), steps);
+        assert!(positions.iter().all(|&position| position < ids.len()));
+
+        // The workspace is reused, so the heads must not leak into the next call.
+        let (plain_pcm, plain_positions, _) = run(&[]);
+        assert!(plain_positions.is_empty());
+        assert_eq!(pcm, plain_pcm);
     }
 }
